@@ -1,0 +1,996 @@
+//! Main window: source picker, share controls, viewer links/QR, viewer stats, settings and log.
+
+use std::collections::VecDeque;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gpui_kit::base::Selectable;
+use gpui_kit::component::button::*;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{ActiveTheme, Disableable, Sizable, Theme, TitleBar, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use ss_core::capture::{CaptureTarget, MonitorInfo, WindowInfo, list_monitors, list_windows};
+use ss_core::config::{AudioMode, HttpsMode, SignalingMode};
+use ss_core::media::SourceState;
+use ss_core::rtc::engine::{ControlCmd, EngineEvent, PeerInfo};
+use ss_core::rtc::link::LinkStatus;
+use ss_core::video::EncoderKind;
+use ss_core::{Config, SharerEvent};
+use ss_protocol::ControlRole;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+use crate::controller::{Cmd, UiEvent};
+use crate::logbuf::LogBuffer;
+use crate::prefs::{ThemeChoice, UiPrefs};
+
+#[derive(Clone, PartialEq)]
+enum Net {
+    Starting,
+    Running { urls: Vec<String>, adapter: String },
+    Failed(String),
+}
+
+struct Inputs {
+    port: Entity<InputState>,
+    host_ips: Entity<InputState>,
+    signaling_url: Entity<InputState>,
+    token: Entity<InputState>,
+    viewer_url: Entity<InputState>,
+    tls_cert: Entity<InputState>,
+    tls_key: Entity<InputState>,
+    fps: Entity<InputState>,
+    bitrate: Entity<InputState>,
+    max_w: Entity<InputState>,
+    max_h: Entity<InputState>,
+    max_viewers: Entity<InputState>,
+}
+
+pub struct AppView {
+    cmd: UnboundedSender<Cmd>,
+    cfg: Config,
+    cfg_path: PathBuf,
+    /// Settings being edited (applied with "Apply").
+    draft: Config,
+    inputs: Inputs,
+    settings_error: Option<String>,
+
+    source_tab: usize,
+    panel_tab: usize,
+    windows: Vec<WindowInfo>,
+    monitors: Vec<MonitorInfo>,
+    selected: Option<CaptureTarget>,
+
+    net: Net,
+    link: Option<LinkStatus>,
+    sharing: Option<String>,
+    sharing_target: Option<CaptureTarget>,
+    share_error: Option<String>,
+    source: Option<String>,
+    paused: Option<String>,
+    peers: Vec<PeerInfo>,
+    qr_for: Option<String>,
+    copied: Option<String>,
+
+    logs: LogBuffer,
+    log_lines: Vec<String>,
+    log_gen: u64,
+    events: VecDeque<String>,
+
+    prefs: UiPrefs,
+    prefs_path: PathBuf,
+    /// Native handle of the main window (taskbar flash on control requests).
+    hwnd: Option<isize>,
+}
+
+/// Everything the main view needs at startup.
+pub struct AppInit {
+    pub cfg: Config,
+    pub cfg_path: PathBuf,
+    pub cmd: UnboundedSender<Cmd>,
+    pub ui_rx: UnboundedReceiver<UiEvent>,
+    pub logs: LogBuffer,
+    pub prefs: UiPrefs,
+    pub prefs_path: PathBuf,
+}
+
+fn input(window: &mut Window, cx: &mut Context<AppView>, value: String, placeholder: &str) -> Entity<InputState> {
+    let placeholder = placeholder.to_string();
+    cx.new(|cx| InputState::new(window, cx).default_value(value).placeholder(placeholder))
+}
+
+impl AppView {
+    pub fn new(init: AppInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let AppInit { cfg, cfg_path, cmd, mut ui_rx, logs, prefs, prefs_path } = init;
+        let ips = cfg.host_ips.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+        let inputs = Inputs {
+            port: input(window, cx, cfg.port.to_string(), "7800"),
+            host_ips: input(window, cx, ips, "auto (e.g. 192.168.1.10)"),
+            signaling_url: input(window, cx, cfg.signaling_url.clone(), "ws://signal.example.com:7800/ws"),
+            token: input(window, cx, cfg.publisher_token.clone().unwrap_or_default(), "optional"),
+            viewer_url: input(window, cx, cfg.viewer_url.clone().unwrap_or_default(), "derived from signaling URL"),
+            tls_cert: input(window, cx, path_str(&cfg.tls_cert), "cert.pem"),
+            tls_key: input(window, cx, path_str(&cfg.tls_key), "key.pem"),
+            fps: input(window, cx, cfg.fps.to_string(), "60"),
+            bitrate: input(window, cx, cfg.bitrate_kbps.to_string(), "10000"),
+            max_w: input(window, cx, cfg.max_width.to_string(), "1920"),
+            max_h: input(window, cx, cfg.max_height.to_string(), "1080"),
+            max_viewers: input(window, cx, cfg.max_viewers.to_string(), "5"),
+        };
+
+        // UI events from the controller.
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = ui_rx.recv().await {
+                if this.update(cx, |v, cx| v.on_event(ev, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // Periodic refresh of the window list and log panel.
+        cx.spawn(async move |this, cx| {
+            let mut n = 0u32;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                n += 1;
+                let ok = this.update(cx, |v, cx| {
+                    if n.is_multiple_of(6) {
+                        v.refresh_sources();
+                    }
+                    if v.logs.generation() != v.log_gen {
+                        (v.log_lines, v.log_gen) = v.logs.snapshot();
+                    }
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let hwnd = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            window.window_handle().ok().and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                _ => None,
+            })
+        };
+        let _ = cmd.send(Cmd::Start(Box::new(cfg.clone())));
+        let mut v = Self {
+            cmd,
+            draft: cfg.clone(),
+            cfg,
+            cfg_path,
+            inputs,
+            settings_error: None,
+            source_tab: 0,
+            panel_tab: 0,
+            windows: vec![],
+            monitors: vec![],
+            selected: None,
+            net: Net::Starting,
+            link: None,
+            sharing: None,
+            sharing_target: None,
+            share_error: None,
+            source: None,
+            paused: None,
+            peers: vec![],
+            qr_for: None,
+            copied: None,
+            logs,
+            log_lines: vec![],
+            log_gen: 0,
+            events: VecDeque::new(),
+            prefs,
+            prefs_path,
+            hwnd,
+        };
+        v.refresh_sources();
+        v
+    }
+
+    fn push_event(&mut self, s: impl Into<String>) {
+        self.events.push_front(s.into());
+        self.events.truncate(8);
+    }
+
+    fn refresh_sources(&mut self) {
+        self.windows = list_windows();
+        self.monitors = list_monitors();
+        // Drop a selection whose window disappeared.
+        if let Some(CaptureTarget::Window { hwnd }) = &self.selected
+            && !self.windows.iter().any(|w| w.hwnd == *hwnd) && self.sharing.is_none() {
+                self.selected = None;
+            }
+    }
+
+    fn on_event(&mut self, ev: UiEvent, cx: &mut Context<Self>) {
+        match ev {
+            UiEvent::Started { urls, adapter } => {
+                self.push_event(format!("network ready on {adapter}"));
+                self.net = Net::Running { urls, adapter };
+            }
+            UiEvent::StartFailed(e) => {
+                self.push_event(format!("start failed: {e}"));
+                self.net = Net::Failed(e);
+            }
+            UiEvent::Sharing { title, target } => {
+                self.sharing_target = Some(target);
+                self.share_error = None;
+                self.paused = None;
+                self.push_event(format!("sharing \"{title}\""));
+                self.sharing = Some(title);
+            }
+            UiEvent::ShareFailed(e) => {
+                self.push_event(format!("share failed: {e}"));
+                self.share_error = Some(e);
+            }
+            UiEvent::Unshared { reason } => {
+                self.sharing = None;
+                self.sharing_target = None;
+                self.source = None;
+                self.paused = None;
+                if let Some(r) = reason {
+                    self.push_event(format!("sharing ended: {r}"));
+                    self.share_error = Some(r);
+                }
+            }
+            UiEvent::Sharer(SharerEvent::Link(s)) => {
+                if let LinkStatus::Disconnected(r) = &s {
+                    self.push_event(format!("signaling: {r}"));
+                }
+                self.link = Some(s);
+            }
+            UiEvent::Sharer(SharerEvent::Engine(e)) => match e {
+                EngineEvent::Peers(p) => self.peers = p,
+                EngineEvent::Source(s) => match s {
+                    SourceState::Started { encoder, width, height, fps } => {
+                        self.source = Some(format!("{encoder} · {width}×{height} @ {fps} fps"));
+                    }
+                    SourceState::Resized { width, height } => {
+                        self.push_event(format!("resolution → {width}×{height}"));
+                    }
+                    SourceState::Paused { reason } => self.paused = Some(reason),
+                    SourceState::Resumed => self.paused = None,
+                    SourceState::Stopped { .. } => {}
+                },
+                EngineEvent::ControlRequest { viewer_id, name } => {
+                    self.push_event(format!("{} requests remote control", name.unwrap_or_else(|| format!("Viewer {viewer_id}"))));
+                    // The app is usually behind the shared content: make the request noticeable.
+                    if let Some(h) = self.hwnd {
+                        ss_core::control::flash_window(h);
+                    }
+                }
+                EngineEvent::Log(l) => self.push_event(l),
+            },
+        }
+        cx.notify();
+    }
+
+    fn start_share(&mut self, cx: &mut Context<Self>) {
+        if let Some(t) = self.selected.clone() {
+            self.share_error = None;
+            let _ = self.cmd.send(Cmd::Share(t));
+        }
+        cx.notify();
+    }
+
+    fn stop_share(&mut self, cx: &mut Context<Self>) {
+        let _ = self.cmd.send(Cmd::Unshare);
+        cx.notify();
+    }
+
+    fn apply_settings(&mut self, cx: &mut Context<Self>) {
+        let v = |e: &Entity<InputState>, cx: &App| e.read(cx).value().trim().to_string();
+        let parse_u32 = |s: String, name: &str| s.parse::<u32>().map_err(|_| format!("{name}: not a number"));
+        let result = (|| -> Result<Config, String> {
+            let mut c = self.draft.clone();
+            c.port = v(&self.inputs.port, cx).parse::<u16>().map_err(|_| "port: invalid".to_string())?;
+            let ips = v(&self.inputs.host_ips, cx);
+            c.host_ips = ips
+                .split([',', ' '])
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse::<IpAddr>().map_err(|_| format!("bad IP address {s:?}")))
+                .collect::<Result<_, _>>()?;
+            c.signaling_url = v(&self.inputs.signaling_url, cx);
+            c.publisher_token = Some(v(&self.inputs.token, cx)).filter(|s| !s.is_empty());
+            c.viewer_url = Some(v(&self.inputs.viewer_url, cx)).filter(|s| !s.is_empty());
+            c.tls_cert = Some(v(&self.inputs.tls_cert, cx)).filter(|s| !s.is_empty()).map(PathBuf::from);
+            c.tls_key = Some(v(&self.inputs.tls_key, cx)).filter(|s| !s.is_empty()).map(PathBuf::from);
+            c.fps = parse_u32(v(&self.inputs.fps, cx), "fps")?.clamp(1, 240);
+            c.bitrate_kbps = parse_u32(v(&self.inputs.bitrate, cx), "bitrate")?.clamp(300, 200_000);
+            c.max_width = parse_u32(v(&self.inputs.max_w, cx), "max width")?.clamp(320, 7680);
+            c.max_height = parse_u32(v(&self.inputs.max_h, cx), "max height")?.clamp(240, 4320);
+            c.max_viewers = parse_u32(v(&self.inputs.max_viewers, cx), "max viewers")?.clamp(1, 50) as usize;
+            if c.signaling == SignalingMode::External && c.signaling_url.is_empty() {
+                return Err("external signaling needs a signaling URL".into());
+            }
+            if c.https == HttpsMode::Pem && (c.tls_cert.is_none() || c.tls_key.is_none()) {
+                return Err("HTTPS (PEM) needs certificate and key paths".into());
+            }
+            Ok(c)
+        })();
+        match result {
+            Ok(c) => {
+                self.settings_error = None;
+                if let Err(e) = c.save(&self.cfg_path) {
+                    self.settings_error = Some(format!("could not save config: {e}"));
+                }
+                self.cfg = c.clone();
+                self.draft = c.clone();
+                self.net = Net::Starting;
+                self.peers.clear();
+                let _ = self.cmd.send(Cmd::Start(Box::new(c)));
+                self.push_event("settings applied, restarting network");
+            }
+            Err(e) => self.settings_error = Some(e),
+        }
+        cx.notify();
+    }
+
+    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prefs.theme = self.prefs.theme.toggled();
+        Theme::change(self.prefs.theme.mode(), Some(window), cx);
+        self.prefs.save(&self.prefs_path);
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------------------- rendering
+
+    fn render_title_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let dark = self.prefs.theme == ThemeChoice::Dark;
+        TitleBar::new()
+            // Flat, theme-coloured bar (the default is a gradient).
+            .bg(theme.title_bar)
+            .border_color(theme.title_bar_border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .pr_2()
+                    .gap_2()
+                    .items_center()
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Screen Share"))
+                    .child(div().flex_1())
+                    .child(
+                        // The whole title bar is a window-drag area. `occlude` takes the button out
+                        // of it, otherwise Windows reports HTCAPTION here and a real mouse click
+                        // starts a window move instead of reaching the button.
+                        div().id("theme-toggle-area").occlude().child(
+                            // Shows the current theme; clicking switches to the other one.
+                            Button::new("theme-toggle")
+                                .ghost()
+                                .icon(if dark { IconName::Moon } else { IconName::Sun })
+                                .label(if dark { "Dark" } else { "Light" })
+                                .tooltip(if dark { "Switch to light theme" } else { "Switch to dark theme" })
+                                .text_color(theme.muted_foreground)
+                                .on_click(cx.listener(|v, _, window, cx| v.toggle_theme(window, cx))),
+                        ),
+                    ),
+            )
+    }
+
+    fn render_sources(&mut self, window_w: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let sharing = self.sharing.is_some();
+        let rows: Vec<AnyElement> = if self.source_tab == 0 {
+            self.windows
+                .iter()
+                .map(|w| {
+                    let target = CaptureTarget::Window { hwnd: w.hwnd };
+                    let selected = self.selected.as_ref() == Some(&target);
+                    let subtitle = format!(
+                        "{} · {}×{}{}",
+                        if w.process_name.is_empty() { "?" } else { &w.process_name },
+                        w.width,
+                        w.height,
+                        if w.minimized { " · minimized" } else { "" }
+                    );
+                    source_row(SharedString::from(format!("w{}", w.hwnd)), w.title.clone(), subtitle, selected, &theme)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.selected = Some(target.clone());
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        } else {
+            self.monitors
+                .iter()
+                .map(|m| {
+                    let target = CaptureTarget::Monitor { hmonitor: m.hmonitor };
+                    let selected = self.selected.as_ref() == Some(&target);
+                    source_row(
+                        SharedString::from(format!("m{}", m.hmonitor)),
+                        m.label(),
+                        format!("{} · at {},{}", m.device_name, m.x, m.y),
+                        selected,
+                        &theme,
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.selected = Some(target.clone());
+                        cx.notify();
+                    }))
+                    .into_any_element()
+                })
+                .collect()
+        };
+        let empty = rows.is_empty();
+
+        v_flex()
+            .w(px(sources_width(window_w)))
+            .h_full()
+            .flex_shrink_0()
+            .rounded_xl()
+            .overflow_hidden()
+            .bg(crate::theme::well(cx))
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .p_2()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        TabBar::new("source-tabs")
+                            .selected_index(self.source_tab)
+                            .child(Tab::new().label(format!("Windows ({})", self.windows.len())))
+                            .child(Tab::new().label(format!("Screens ({})", self.monitors.len())))
+                            .on_click(cx.listener(|v, ix: &usize, _, cx| {
+                                v.source_tab = *ix;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1())
+                    // Icon only: a text label did not fit next to the tabs in a narrow window.
+                    .child(
+                        Button::new("refresh")
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .tooltip("Refresh the list")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.refresh_sources();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("source-list")
+                    .flex_1()
+                    .px_2()
+                    .overflow_y_scrollbar()
+                    .children(rows)
+                    .when(empty, |d| d.child(div().p_4().text_color(theme.muted_foreground).child("Nothing to share."))),
+            )
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(if sharing {
+                        Button::new("stop").danger().label("Stop sharing").on_click(cx.listener(|v, _, _, cx| v.stop_share(cx)))
+                    } else {
+                        Button::new("start")
+                            .primary()
+                            .label(if self.selected.is_some() { "Start sharing" } else { "Select a window or screen" })
+                            .disabled(self.selected.is_none() || !matches!(self.net, Net::Running { .. }))
+                            .on_click(cx.listener(|v, _, _, cx| v.start_share(cx)))
+                    })
+                    .when(sharing && self.selected.is_some() && self.selected != self.sharing_target, |d| {
+                        d.child(
+                            Button::new("switch").outline().label("Switch to selected source").on_click(
+                                cx.listener(|v, _, _, cx| v.start_share(cx)),
+                            ),
+                        )
+                    }),
+            )
+    }
+
+    fn render_status(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let (dot, text) = match (&self.net, &self.sharing, &self.paused) {
+            (Net::Failed(_), _, _) => (theme.danger, "Network error".to_string()),
+            (Net::Starting, _, _) => (theme.warning, "Starting…".to_string()),
+            (_, Some(_), Some(p)) => (theme.warning, format!("Paused — {p}")),
+            (_, Some(t), None) => (theme.success, format!("Sharing: {t}")),
+            (_, None, _) => (theme.muted_foreground, "Not sharing".to_string()),
+        };
+        let connected = self.peers.iter().filter(|p| p.state == "connected").count();
+        let link = match (&self.cfg.signaling, &self.link) {
+            (SignalingMode::Embedded, _) => "built-in signaling".to_string(),
+            (_, Some(LinkStatus::Connected)) => "external signaling: connected".to_string(),
+            (_, Some(LinkStatus::Connecting)) => "external signaling: connecting…".to_string(),
+            (_, Some(LinkStatus::Disconnected(r))) => format!("external signaling: {r}"),
+            (_, None) => "external signaling".to_string(),
+        };
+        v_flex()
+            .gap_1()
+            .p_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().size(px(10.)).rounded_full().bg(dot))
+                    .child(div().flex_1().min_w_0().truncate().text_lg().font_weight(FontWeight::SEMIBOLD).child(text))
+                    .child(div().flex_shrink_0().text_sm().child(format!("{connected}/{} viewers", self.cfg.max_viewers))),
+            )
+            .child(div().text_sm().text_color(theme.muted_foreground).child(self.source.clone().unwrap_or_else(|| {
+                match &self.net {
+                    Net::Running { adapter, .. } => format!("GPU: {adapter} · {link}"),
+                    Net::Failed(e) => e.clone(),
+                    Net::Starting => "starting network…".into(),
+                }
+            })))
+            .when_some(self.share_error.clone(), |d, e| d.child(div().text_sm().text_color(theme.danger).child(e)))
+    }
+
+    fn render_links(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let urls = match &self.net {
+            Net::Running { urls, .. } => urls.clone(),
+            _ => vec![],
+        };
+        let mut col = v_flex().gap_2().child(div().font_weight(FontWeight::SEMIBOLD).child("Viewer link"));
+        if urls.is_empty() {
+            col = col.child(div().text_sm().text_color(theme.muted_foreground).child("—"));
+        }
+        for (i, url) in urls.iter().enumerate() {
+            let u1 = url.clone();
+            let u2 = url.clone();
+            let copied = self.copied.as_deref() == Some(url.as_str());
+            col = col.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().truncate().font_family("Cascadia Mono").text_sm().child(url.clone()))
+                    .child(Button::new(("copy", i)).outline().label(if copied { "Copied" } else { "Copy" }).on_click(
+                        cx.listener(move |v, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(u1.clone()));
+                            v.copied = Some(u1.clone());
+                            cx.notify();
+                        }),
+                    ))
+                    .child(Button::new(("qr", i)).ghost().label("QR").on_click(cx.listener(move |v, _, _, cx| {
+                        v.qr_for = if v.qr_for.as_deref() == Some(u2.as_str()) { None } else { Some(u2.clone()) };
+                        cx.notify();
+                    }))),
+            );
+        }
+        if let Some(u) = &self.qr_for {
+            col = col.child(h_flex().child(crate::qr::render(u, 4.0)));
+        }
+        col.child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("Open the link in Chrome or Edge on any device in this network. Add ?stats for statistics."),
+        )
+    }
+
+    fn control(&mut self, c: ControlCmd, cx: &mut Context<Self>) {
+        let _ = self.cmd.send(Cmd::Control(c));
+        cx.notify();
+    }
+
+    /// `wide`: a table row per viewer; otherwise two lines (name, state, control / link stats).
+    fn render_peers(&mut self, wide: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let can_control = matches!(self.sharing_target, Some(CaptureTarget::Monitor { .. }));
+        let controller = self.peers.iter().find(|p| p.control == ControlRole::Controller).map(peer_name);
+        // Name and address take what is left; the rest have fixed widths.
+        let header = h_flex()
+            .gap_2()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(div().flex_1().min_w(px(90.)).child("viewer"))
+            .child(div().w(px(90.)).child("state"))
+            .child(div().flex_1().min_w(px(110.)).child("address"))
+            .child(div().w(px(64.)).child("RTT"))
+            .child(div().w(px(76.)).child("bitrate"))
+            .child(div().w(px(70.)).child("NACK/PLI"))
+            .child(div().w(px(CONTROL_COL)).child("control"));
+        let mut col = v_flex()
+            .gap_1()
+            .p_3()
+            .rounded_xl()
+            .bg(crate::theme::well(cx))
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Viewers"))
+                    .when_some(controller.clone(), |d, name| {
+                        d.child(div().min_w_0().text_sm().child(format!("Controlled by {name}"))).child(
+                            Button::new("revoke-all")
+                                .danger()
+                                .small()
+                                .label("Take back control")
+                                .on_click(cx.listener(|v, _, _, cx| v.control(ControlCmd::Revoke, cx))),
+                        )
+                    }),
+            );
+
+        // Pending requests, oldest first (the engine reports peers in join order).
+        for p in self.peers.iter().filter(|p| p.control == ControlRole::Pending) {
+            let (id_a, id_d) = (p.viewer_id.clone(), p.viewer_id.clone());
+            let ip = p.remote.as_deref().and_then(|r| r.rsplit_once(':').map(|(ip, _)| ip.to_string()));
+            let what = match &controller {
+                Some(c) => format!(" (approving takes control away from {c})"),
+                None => String::new(),
+            };
+            col = col.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .p_2()
+                    .my_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.warning)
+                    .child(div().size(px(8.)).rounded_full().bg(theme.warning))
+                    .child(
+                        div().flex_1().min_w_0().text_sm().child(format!(
+                            "{}{} asks for remote control{what}",
+                            peer_name(p),
+                            ip.map(|ip| format!(" ({ip})")).unwrap_or_default()
+                        )),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("approve-{}", p.viewer_id)))
+                            .primary()
+                            .small()
+                            .label("Approve")
+                            .on_click(cx.listener(move |v, _, _, cx| v.control(ControlCmd::Approve(id_a.clone()), cx))),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("deny-{}", p.viewer_id)))
+                            .outline()
+                            .small()
+                            .label("Deny")
+                            .on_click(cx.listener(move |v, _, _, cx| v.control(ControlCmd::Deny(id_d.clone()), cx))),
+                    ),
+            );
+        }
+
+        if wide {
+            col = col.child(header);
+        }
+        if self.peers.is_empty() {
+            col = col.child(div().text_sm().text_color(theme.muted_foreground).child("No viewers yet."));
+        }
+        for p in &self.peers {
+            let id = p.viewer_id.clone();
+            let control_cell: AnyElement = match p.control {
+                ControlRole::Controller => h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().text_color(theme.success).child(if p.control_paused {
+                        "controlling (paused)"
+                    } else {
+                        "controlling"
+                    }))
+                    .child(
+                        Button::new(SharedString::from(format!("revoke-{id}")))
+                            .outline()
+                            .xsmall()
+                            .label("Revoke")
+                            .on_click(cx.listener(|v, _, _, cx| v.control(ControlCmd::Revoke, cx))),
+                    )
+                    .into_any_element(),
+                ControlRole::Pending => div().text_color(theme.warning).child("requesting").into_any_element(),
+                ControlRole::None if can_control && p.state == "connected" => Button::new(SharedString::from(format!("give-{id}")))
+                    .ghost()
+                    .xsmall()
+                    .label("Give control")
+                    .on_click(cx.listener(move |v, _, _, cx| v.control(ControlCmd::Give(id.clone()), cx)))
+                    .into_any_element(),
+                ControlRole::None => div().text_color(theme.muted_foreground).child("—").into_any_element(),
+            };
+            let address = p.remote.clone().unwrap_or_else(|| "—".into());
+            let rtt = p.rtt_ms.map(|r| format!("{r:.1} ms")).unwrap_or_else(|| "—".into());
+            let bitrate = format!("{:.0} kb/s", p.tx_kbps);
+            let nack = format!("{}/{}", p.nacks, p.plis + p.firs);
+            col = col.child(if wide {
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .items_center()
+                    .min_h(px(26.))
+                    .child(div().flex_1().min_w(px(90.)).truncate().child(peer_name(p)))
+                    .child(div().w(px(90.)).truncate().child(p.state.clone()))
+                    .child(div().flex_1().min_w(px(110.)).truncate().child(address))
+                    .child(div().w(px(64.)).child(rtt))
+                    .child(div().w(px(76.)).child(bitrate))
+                    .child(div().w(px(70.)).child(nack))
+                    .child(div().w(px(CONTROL_COL)).child(control_cell))
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_sm()
+                            .items_center()
+                            .min_h(px(26.))
+                            .child(div().flex_1().min_w_0().truncate().child(peer_name(p)))
+                            .child(div().flex_shrink_0().text_color(theme.muted_foreground).child(p.state.clone()))
+                            .child(div().flex_shrink_0().child(control_cell)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{address} · RTT {rtt} · {bitrate} · NACK/PLI {nack}")),
+                    )
+                    .into_any_element()
+            });
+        }
+        col.child(div().pt_1().text_xs().text_color(theme.muted_foreground).child(if can_control {
+            "Viewers can request control from the viewer page. Using your own mouse or keyboard pauses \
+             remote input; Ctrl+Alt+Esc takes control back."
+        } else {
+            "Remote control is available while a whole screen is shared."
+        }))
+    }
+
+    fn choice<T: PartialEq + Copy + 'static>(
+        &self,
+        id: &'static str,
+        options: &[(T, &'static str)],
+        current: T,
+        set: fn(&mut Config, T),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut row = h_flex().flex_wrap().gap_1();
+        for (i, (value, label)) in options.iter().enumerate() {
+            let value = *value;
+            row = row.child(
+                Button::new((id, i))
+                    .outline()
+                    .selected(current == value)
+                    .label(*label)
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        set(&mut v.draft, value);
+                        cx.notify();
+                    })),
+            );
+        }
+        row
+    }
+
+    fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let d = self.draft.clone();
+        let field = |label: &str, el: AnyElement| {
+            h_flex()
+                .gap_3()
+                .items_center()
+                .child(div().w(px(130.)).flex_shrink_0().text_sm().text_color(theme.muted_foreground).child(label.to_string()))
+                .child(div().flex_1().min_w_0().child(el))
+        };
+        v_flex()
+            .gap_2()
+            .child(field(
+                "Signaling",
+                self.choice(
+                    "sig",
+                    &[(SignalingMode::Embedded, "Built-in (LAN)"), (SignalingMode::External, "External server")],
+                    d.signaling,
+                    |c, v| c.signaling = v,
+                    cx,
+                )
+                .into_any_element(),
+            ))
+            .when(d.signaling == SignalingMode::External, |col| {
+                col.child(field("Signaling URL", Input::new(&self.inputs.signaling_url).into_any_element()))
+                    .child(field("Publisher token", Input::new(&self.inputs.token).into_any_element()))
+                    .child(field("Public viewer URL", Input::new(&self.inputs.viewer_url).into_any_element()))
+            })
+            .child(field("Port (TCP+UDP)", Input::new(&self.inputs.port).into_any_element()))
+            .child(field("Host IPs", Input::new(&self.inputs.host_ips).into_any_element()))
+            .when(d.signaling == SignalingMode::Embedded, |col| {
+                col.child(field(
+                    "HTTPS",
+                    self.choice(
+                        "https",
+                        &[(HttpsMode::Off, "Off"), (HttpsMode::SelfSigned, "Self-signed"), (HttpsMode::Pem, "PEM files")],
+                        d.https,
+                        |c, v| c.https = v,
+                        cx,
+                    )
+                    .into_any_element(),
+                ))
+                .when(d.https == HttpsMode::Pem, |col| {
+                    col.child(field("Certificate", Input::new(&self.inputs.tls_cert).into_any_element()))
+                        .child(field("Private key", Input::new(&self.inputs.tls_key).into_any_element()))
+                })
+                .child(field("Max viewers", Input::new(&self.inputs.max_viewers).into_any_element()))
+            })
+            .child(field(
+                "Encoder",
+                self.choice(
+                    "enc",
+                    &[(EncoderKind::Auto, "Auto"), (EncoderKind::Hardware, "Hardware"), (EncoderKind::Software, "Software")],
+                    d.encoder,
+                    |c, v| c.encoder = v,
+                    cx,
+                )
+                .into_any_element(),
+            ))
+            .child(field(
+                "Audio",
+                self.choice(
+                    "audio",
+                    &[(AudioMode::Off, "Off"), (AudioMode::Auto, "App / system"), (AudioMode::System, "Always system")],
+                    d.audio,
+                    |c, v| c.audio = v,
+                    cx,
+                )
+                .into_any_element(),
+            ))
+            .child(field(
+                "Cursor",
+                self.choice("cursor", &[(true, "Show"), (false, "Hide")], d.cursor, |c, v| c.cursor = v, cx).into_any_element(),
+            ))
+            .child(field("Frame rate", Input::new(&self.inputs.fps).into_any_element()))
+            .child(field("Bitrate (kbit/s)", Input::new(&self.inputs.bitrate).into_any_element()))
+            .child(field(
+                "Max resolution",
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().w(px(90.)).child(Input::new(&self.inputs.max_w)))
+                    .child("×")
+                    .child(div().w(px(90.)).child(Input::new(&self.inputs.max_h)))
+                    .into_any_element(),
+            ))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .items_center()
+                    .pt_2()
+                    .child(Button::new("apply").primary().label("Apply & restart network").on_click(
+                        cx.listener(|v, _, _, cx| v.apply_settings(cx)),
+                    ))
+                    .when_some(self.settings_error.clone(), |d, e| d.child(div().text_sm().text_color(theme.danger).child(e)))
+                    .child(div().min_w_0().text_xs().text_color(theme.muted_foreground).child(format!("Saved to {}", self.cfg_path.display()))),
+            )
+    }
+
+    fn render_log(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        v_flex()
+            .gap_1()
+            .p_3()
+            .rounded_xl()
+            .bg(crate::theme::well(cx))
+            .border_1()
+            .border_color(theme.border)
+            .children(self.events.iter().map(|e| div().text_sm().child(e.clone())))
+            .child(div().h(px(8.)))
+            .children(
+                self.log_lines
+                    .iter()
+                    .rev()
+                    .take(200)
+                    .map(|l| div().font_family("Cascadia Mono").text_xs().text_color(theme.muted_foreground).child(l.clone())),
+            )
+    }
+}
+
+/// Width of the "control" column (fits "controlling (paused)" + Revoke).
+const CONTROL_COL: f32 = 230.;
+
+/// Source list width: a third of the window, within 260..380 px.
+fn sources_width(window_w: f32) -> f32 {
+    (window_w * 0.3).clamp(260., 380.)
+}
+
+fn peer_name(p: &PeerInfo) -> String {
+    p.name.clone().unwrap_or_else(|| format!("Viewer {}", p.viewer_id))
+}
+
+fn path_str(p: &Option<PathBuf>) -> String {
+    p.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+}
+
+fn source_row(
+    id: SharedString,
+    title: String,
+    subtitle: String,
+    selected: bool,
+    theme: &gpui_kit::component::Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::ListBoxOption)
+        .aria_label(title.clone())
+        .aria_description(subtitle.clone())
+        .flex()
+        .flex_col()
+        .px_3()
+        .py_2()
+        .mb_1()
+        .rounded_md()
+        .cursor_pointer()
+        .border_1()
+        .when(selected, |d| d.bg(theme.accent).border_color(theme.ring))
+        .when(!selected, |d| d.border_color(transparent_black()).hover(|s| s.bg(theme.secondary)))
+        .child(div().text_sm().truncate().child(title))
+        .child(div().text_xs().truncate().text_color(theme.muted_foreground).child(subtitle))
+}
+
+impl Render for AppView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let window_w = f32::from(window.viewport_size().width);
+        // Room for the viewers table: window − source list − paddings/gaps − card padding.
+        let main_w = window_w - sources_width(window_w) - 24. - 16. - 8.;
+        let wide_peers = main_w - 24. >= 790.;
+        let panel = match self.panel_tab {
+            0 => self.render_settings(cx).into_any_element(),
+            _ => self.render_log(cx).into_any_element(),
+        };
+        let body = h_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p_3()
+            .gap_4()
+            .child(self.render_sources(window_w, cx))
+            .child(
+                v_flex()
+                    .id("main")
+                    .flex_1()
+                    // Without this the column cannot shrink below its widest content and is cut off.
+                    .min_w_0()
+                    .h_full()
+                    .pr_2()
+                    .gap_4()
+                    .overflow_y_scrollbar()
+                    .child(self.render_status(cx))
+                    .child(self.render_links(cx))
+                    .child(self.render_peers(wide_peers, cx))
+                    .child(
+                        v_flex()
+                            .gap_3()
+                            .child(
+                                TabBar::new("panel-tabs")
+                                    .selected_index(self.panel_tab)
+                                    .child(Tab::new().label("Settings"))
+                                    .child(Tab::new().label("Log"))
+                                    .on_click(cx.listener(|v, ix: &usize, _, cx| {
+                                        v.panel_tab = *ix;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(panel),
+                    ),
+            );
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(self.render_title_bar(cx))
+            .child(body)
+    }
+}
