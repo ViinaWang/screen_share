@@ -1,4 +1,4 @@
-//! Asset source: GPUI Kit's default assets (window-control glyphs, component icons) plus the two
+//! Asset source: GPUI Kit's default assets (window-control glyphs, component icons) plus the few
 //! extra Lucide icons this app uses. Embedding the whole Lucide catalogue would only grow the binary.
 
 use std::borrow::Cow;
@@ -8,6 +8,7 @@ use gpui_kit::{AssetSource, Result, SharedString};
 const EXTRA: &[(&str, &[u8])] = &[
     ("icons/sun.svg", include_bytes!("../assets/icons/sun.svg")),
     ("icons/moon.svg", include_bytes!("../assets/icons/moon.svg")),
+    ("icons/arrow-down-to-line.svg", include_bytes!("../assets/icons/arrow-down-to-line.svg")),
 ];
 
 pub struct AppAssets;

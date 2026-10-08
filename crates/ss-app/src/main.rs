@@ -7,6 +7,7 @@ mod logbuf;
 mod prefs;
 mod qr;
 mod theme;
+mod tray;
 mod ui;
 
 use gpui_kit::component::{Theme, TitleBar};

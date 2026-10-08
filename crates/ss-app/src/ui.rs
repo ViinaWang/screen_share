@@ -27,6 +27,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::controller::{Cmd, UiEvent};
 use crate::logbuf::LogBuffer;
 use crate::prefs::{ThemeChoice, UiPrefs};
+use crate::tray::{self, Tray, TrayEvent};
 
 #[derive(Clone, PartialEq)]
 enum Net {
@@ -85,8 +86,10 @@ pub struct AppView {
 
     prefs: UiPrefs,
     prefs_path: PathBuf,
-    /// Native handle of the main window (taskbar flash on control requests).
+    /// Native handle of the main window (taskbar flash on control requests, hide/show).
     hwnd: Option<isize>,
+    /// Notification-area icon (`None` if it could not be created: then nothing hides to the tray).
+    tray: Option<Tray>,
 }
 
 /// Everything the main view needs at startup.
@@ -193,9 +196,119 @@ impl AppView {
             prefs,
             prefs_path,
             hwnd,
+            tray: None,
         };
         v.refresh_sources();
+        v.init_tray(window, cx);
         v
+    }
+
+    // ------------------------------------------------------------------------- tray
+
+    fn init_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hwnd.is_none() {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        match Tray::new(tx) {
+            Ok(t) => self.tray = Some(t),
+            Err(e) => {
+                tracing::warn!("no tray icon: {e}");
+                return;
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = rx.recv().await {
+                if this.update(cx, |v, cx| v.on_tray(ev, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // The close button hides to the tray (unless turned off in the tray menu).
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| this.update(cx, |v, cx| v.on_close_requested(cx)).unwrap_or(true));
+        self.sync_tray();
+    }
+
+    fn on_tray(&mut self, ev: TrayEvent, cx: &mut Context<Self>) {
+        match ev {
+            TrayEvent::Show => {
+                if let Some(h) = self.hwnd {
+                    tray::show_window(h);
+                }
+            }
+            TrayEvent::StopSharing => self.stop_share(cx),
+            TrayEvent::ToggleCloseToTray => {
+                self.prefs.close_to_tray = !self.prefs.close_to_tray;
+                self.prefs.save(&self.prefs_path);
+            }
+            TrayEvent::Quit => {
+                // Remove the icon now: entities are not dropped when the app quits.
+                self.tray = None;
+                cx.quit();
+            }
+        }
+        self.sync_tray();
+        cx.notify();
+    }
+
+    /// `false` keeps the window open (it was hidden to the tray instead).
+    fn on_close_requested(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.prefs.close_to_tray && self.tray.is_some() {
+            self.hide_to_tray(cx);
+            return false;
+        }
+        self.tray = None;
+        true
+    }
+
+    fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
+        let (Some(h), Some(tray)) = (self.hwnd, &self.tray) else { return };
+        tray::hide_window(h);
+        if !self.prefs.tray_hint_shown {
+            tray.notify(
+                "Screen Share is still running",
+                "Sharing goes on in the background. Click the tray icon to open the window, right-click for more.",
+            );
+            self.prefs.tray_hint_shown = true;
+            self.prefs.save(&self.prefs_path);
+        }
+        cx.notify();
+    }
+
+    fn window_hidden(&self) -> bool {
+        self.hwnd.is_some_and(|h| !tray::is_window_visible(h))
+    }
+
+    /// Tells the tray (or, while the window is hidden, the user) about something that needs them.
+    fn notify_hidden(&self, title: &str, text: &str) {
+        if let Some(tray) = &self.tray
+            && self.window_hidden()
+        {
+            tray.notify(title, text);
+        }
+    }
+
+    /// Tooltip, idle/live icon and menu state of the tray icon.
+    fn sync_tray(&self) {
+        let Some(tray) = &self.tray else { return };
+        let tip = match &self.sharing {
+            None => "Screen Share — not sharing".to_string(),
+            Some(title) => {
+                let n = ss_core::sharer::connected_count(&self.peers);
+                let viewers = if n == 1 { "1 viewer".to_string() } else { format!("{n} viewers") };
+                let control = self
+                    .peers
+                    .iter()
+                    .find(|p| p.control == ControlRole::Controller)
+                    .map(|p| format!(" · controlled by {}", peer_name(p)))
+                    .unwrap_or_default();
+                format!("Screen Share — sharing {title} · {viewers}{control}")
+            }
+        };
+        tray.set_status(&tip, self.sharing.is_some());
+        tray.set_menu_state(self.sharing.is_some(), self.prefs.close_to_tray);
     }
 
     fn push_event(&mut self, s: impl Into<String>) {
@@ -242,6 +355,7 @@ impl AppView {
                 self.source = None;
                 self.paused = None;
                 if let Some(r) = reason {
+                    self.notify_hidden("Sharing ended", &r);
                     self.push_event(format!("sharing ended: {r}"));
                     self.share_error = Some(r);
                 }
@@ -266,15 +380,19 @@ impl AppView {
                     SourceState::Stopped { .. } => {}
                 },
                 EngineEvent::ControlRequest { viewer_id, name } => {
-                    self.push_event(format!("{} requests remote control", name.unwrap_or_else(|| format!("Viewer {viewer_id}"))));
-                    // The app is usually behind the shared content: make the request noticeable.
+                    let who = name.unwrap_or_else(|| format!("Viewer {viewer_id}"));
+                    self.push_event(format!("{who} requests remote control"));
+                    // The app is usually behind the shared content (or in the tray): make the
+                    // request noticeable.
                     if let Some(h) = self.hwnd {
                         ss_core::control::flash_window(h);
                     }
+                    self.notify_hidden("Remote control request", &format!("{who} asks for remote control. Click to answer."));
                 }
                 EngineEvent::Log(l) => self.push_event(l),
             },
         }
+        self.sync_tray();
         cx.notify();
     }
 
@@ -363,6 +481,19 @@ impl AppView {
                     .items_center()
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Screen Share"))
                     .child(div().flex_1())
+                    .when(self.tray.is_some(), |d| {
+                        d.child(
+                            div().id("hide-area").occlude().child(
+                                Button::new("hide-to-tray")
+                                    .ghost()
+                                    .icon(IconName::ArrowDownToLine)
+                                    .label("Hide")
+                                    .tooltip("Hide to the notification area; sharing goes on")
+                                    .text_color(theme.muted_foreground)
+                                    .on_click(cx.listener(|v, _, _, cx| v.hide_to_tray(cx))),
+                            ),
+                        )
+                    })
                     .child(
                         // The whole title bar is a window-drag area. `occlude` takes the button out
                         // of it, otherwise Windows reports HTCAPTION here and a real mouse click

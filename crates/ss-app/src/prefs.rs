@@ -32,13 +32,23 @@ impl ThemeChoice {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
     pub theme: ThemeChoice,
     /// Control key (lowercase hex): a viewer presenting it gets remote control without approval
     /// while nobody controls. Changed only by the sharer ("Refresh key").
     pub control_key: Option<String>,
+    /// The window's close button hides the app to the tray instead of quitting.
+    pub close_to_tray: bool,
+    /// The "still running in the tray" notification was shown once.
+    pub tray_hint_shown: bool,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self { theme: ThemeChoice::default(), control_key: None, close_to_tray: true, tray_hint_shown: false }
+    }
 }
 
 /// A new control key: 32 random bytes as lowercase hex ([`ss_protocol::CONTROL_KEY_HEX_LEN`] chars).
