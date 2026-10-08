@@ -74,6 +74,8 @@ pub struct AppView {
     paused: Option<String>,
     peers: Vec<PeerInfo>,
     qr_for: Option<String>,
+    /// The control-key QR is on screen (hidden by default: it must not end up in the share).
+    key_qr: bool,
     copied: Option<String>,
 
     logs: LogBuffer,
@@ -182,6 +184,7 @@ impl AppView {
             paused: None,
             peers: vec![],
             qr_for: None,
+            key_qr: false,
             copied: None,
             logs,
             log_lines: vec![],
@@ -215,6 +218,8 @@ impl AppView {
             UiEvent::Started { urls, adapter } => {
                 self.push_event(format!("network ready on {adapter}"));
                 self.net = Net::Running { urls, adapter };
+                // Every (re)start begins with a fresh engine: hand it the control key again.
+                let _ = self.cmd.send(Cmd::Control(ControlCmd::SetKey(self.prefs.control_key.clone())));
             }
             UiEvent::StartFailed(e) => {
                 self.push_event(format!("start failed: {e}"));
@@ -577,6 +582,164 @@ impl AppView {
                 .text_color(theme.muted_foreground)
                 .child("Open the link in Chrome or Edge on any device in this network. Add ?stats for statistics."),
         )
+    }
+
+    // ------------------------------------------------------------------------- control key
+
+    /// QR text for the control key: the viewer link with the key in the fragment, so the same image
+    /// works picked from a photo album (the page decodes it) and scanned with a camera (opens the page).
+    fn control_key_url(&self) -> Option<String> {
+        let key = self.prefs.control_key.as_ref()?;
+        let base = match &self.net {
+            Net::Running { urls, .. } => urls.first()?.clone(),
+            _ => return None,
+        };
+        Some(format!("{}#ck={key}", base.split('#').next().unwrap_or_default()))
+    }
+
+    fn set_control_key(&mut self, key: Option<String>) {
+        if key.is_none() {
+            self.key_qr = false;
+        }
+        self.prefs.control_key = key.clone();
+        self.prefs.save(&self.prefs_path);
+        let _ = self.cmd.send(Cmd::Control(ControlCmd::SetKey(key)));
+    }
+
+    fn new_control_key(&mut self) {
+        match crate::prefs::new_control_key() {
+            Ok(k) => {
+                self.set_control_key(Some(k));
+                self.push_event("new control key created; earlier QR images no longer work");
+            }
+            Err(e) => self.push_event(format!("could not create a control key: {e:#}")),
+        }
+    }
+
+    /// Asks before an action that makes every saved key image useless.
+    fn confirm_key_change(&mut self, title: &str, apply: fn(&mut Self), window: &mut Window, cx: &mut Context<Self>) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            title,
+            Some("Every QR image handed out so far stops working."),
+            &["Continue", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |v, cx| {
+                    apply(v);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn save_key_image(&mut self, cx: &mut Context<Self>) {
+        let Some(bytes) = self.control_key_url().and_then(|u| crate::qr::png(&u, 12)) else { return };
+        let dir = std::env::var_os("USERPROFILE")
+            .map(|p| PathBuf::from(p).join("Pictures"))
+            .filter(|p| p.is_dir())
+            .or_else(|| self.cfg_path.parent().map(PathBuf::from))
+            .unwrap_or_default();
+        let path = cx.prompt_for_new_path(&dir, Some("screen-share-control-key.png"));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = path.await else { return };
+            let msg = match std::fs::write(&path, &bytes) {
+                Ok(()) => format!("control key image saved to {}", path.display()),
+                Err(e) => format!("could not save {}: {e}", path.display()),
+            };
+            let _ = this.update(cx, |v, cx| {
+                v.push_event(msg);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn copy_key_image(&mut self, cx: &mut Context<Self>) {
+        let Some(bytes) = self.control_key_url().and_then(|u| crate::qr::png(&u, 12)) else { return };
+        cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, bytes)));
+        self.push_event("control key image copied");
+        cx.notify();
+    }
+
+    fn render_control_key(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let mut col = v_flex().gap_2().child(div().font_weight(FontWeight::SEMIBOLD).child("Long-term control"));
+        if self.prefs.control_key.is_none() {
+            return col
+                .child(div().text_sm().text_color(theme.muted_foreground).child(
+                    "Create a control key and hand its QR image to trusted viewers: they get remote control \
+                     without asking you each time.",
+                ))
+                .child(
+                    h_flex().child(
+                        Button::new("key-create")
+                            .outline()
+                            .label("Create control key")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.new_control_key();
+                                cx.notify();
+                            })),
+                    ),
+                );
+        }
+        let url = self.control_key_url();
+        let ready = url.is_some();
+        col = col.child(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    Button::new("key-show")
+                        .outline()
+                        .label(if self.key_qr { "Hide QR" } else { "Show QR" })
+                        .disabled(!ready)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.key_qr = !v.key_qr;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("key-save")
+                        .outline()
+                        .label("Save image…")
+                        .disabled(!ready)
+                        .on_click(cx.listener(|v, _, _, cx| v.save_key_image(cx))),
+                )
+                .child(
+                    Button::new("key-copy")
+                        .ghost()
+                        .label("Copy image")
+                        .disabled(!ready)
+                        .on_click(cx.listener(|v, _, _, cx| v.copy_key_image(cx))),
+                )
+                .child(Button::new("key-refresh").ghost().label("Refresh key").on_click(cx.listener(|v, _, window, cx| {
+                    v.confirm_key_change("Replace the control key?", Self::new_control_key, window, cx)
+                })))
+                .child(Button::new("key-disable").ghost().label("Disable").on_click(cx.listener(|v, _, window, cx| {
+                    v.confirm_key_change(
+                        "Disable the control key?",
+                        |v| {
+                            v.set_control_key(None);
+                            v.push_event("control key disabled");
+                        },
+                        window,
+                        cx,
+                    )
+                }))),
+        );
+        if self.key_qr
+            && let Some(u) = &url
+        {
+            col = col.child(h_flex().child(crate::qr::render(u, 4.0)));
+        }
+        col.child(div().text_xs().text_color(theme.muted_foreground).child(
+            "Anyone with this image gets control at once while nobody else controls (otherwise you are asked). \
+             Don't show it on a shared screen. \"Refresh key\" makes all handed-out images useless.",
+        ))
     }
 
     fn control(&mut self, c: ControlCmd, cx: &mut Context<Self>) {
@@ -970,6 +1133,7 @@ impl Render for AppView {
                     .child(self.render_status(cx))
                     .child(self.render_links(cx))
                     .child(self.render_peers(wide_peers, cx))
+                    .child(self.render_control_key(cx))
                     .child(
                         v_flex()
                             .gap_3()

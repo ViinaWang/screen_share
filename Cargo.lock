@@ -6876,8 +6876,10 @@ name = "ss-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "getrandom 0.3.4",
  "gpui-kit",
  "parking_lot",
+ "png 0.18.1",
  "qrcode",
  "raw-window-handle",
  "serde",

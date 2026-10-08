@@ -1,5 +1,6 @@
-//! UI-only preferences (kept apart from the sharing `Config`), stored next to it as
-//! `screen-share.ui.json` (i.e. beside the executable).
+//! UI preferences and the remote-control key (kept apart from the sharing `Config`, so changing them
+//! never restarts networking), stored next to it as `screen-share.ui.json` (i.e. beside the
+//! executable).
 
 use std::path::{Path, PathBuf};
 
@@ -35,6 +36,16 @@ impl ThemeChoice {
 #[serde(default)]
 pub struct UiPrefs {
     pub theme: ThemeChoice,
+    /// Control key (lowercase hex): a viewer presenting it gets remote control without approval
+    /// while nobody controls. Changed only by the sharer ("Refresh key").
+    pub control_key: Option<String>,
+}
+
+/// A new control key: 32 random bytes as lowercase hex ([`ss_protocol::CONTROL_KEY_HEX_LEN`] chars).
+pub fn new_control_key() -> anyhow::Result<String> {
+    let mut b = [0u8; ss_protocol::CONTROL_KEY_HEX_LEN / 2];
+    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no system randomness: {e}"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 impl UiPrefs {
