@@ -11,7 +11,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "e2e": "node e2e/run.mjs",
-    "e2e:control": "node e2e/control.mjs"
+    "e2e:control": "node e2e/control.mjs",
+    "e2e:controlkey": "node e2e/controlkey.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.4",
@@ -27,5 +28,8 @@
       "onFail": "download"
     }
   },
-  "packageManager": "pnpm@12.9.1"
+  "packageManager": "pnpm@12.9.1",
+  "dependencies": {
+    "jsqr": "^1.4.0"
+  }
 }

@@ -56,7 +56,7 @@ export type MetaMessage =
 export type MetaRequest =
   | { t: 'ping'; id: number; c: number }
   | { t: 'hello'; name: string }
-  | { t: 'controlRequest' }
+  | { t: 'controlRequest'; key?: string }
   | { t: 'controlCancel' }
   | { t: 'controlRelease' }
   | { t: 'input'; g: number; e: InputEvent };
@@ -64,6 +64,9 @@ export type MetaRequest =
 // ---- remote control ----
 
 export const MAX_NAME_CHARS = 32;
+
+/** Length of the sharer's control key (32 random bytes, lowercase hex). */
+export const CONTROL_KEY_HEX_LEN = 64;
 
 export type ControlRole = 'none' | 'pending' | 'controller';
 
@@ -74,7 +77,8 @@ export type ControlNotice =
   | { kind: 'expired' }
   | { kind: 'revoked' }
   | { kind: 'transferred'; to: string }
-  | { kind: 'unavailable'; reason: string };
+  | { kind: 'unavailable'; reason: string }
+  | { kind: 'badKey' };
 
 export interface ControlStatus {
   /** The current share can be controlled at all (whole-screen shares only). */
@@ -86,6 +90,8 @@ export interface ControlStatus {
   grant: number;
   /** Remote input is paused because someone uses the sharer's own mouse/keyboard. */
   paused: boolean;
+  /** The sharer has a control key; presenting it gives control without approval. */
+  keyEnabled: boolean;
   notice?: ControlNotice;
 }
 

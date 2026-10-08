@@ -9,6 +9,7 @@
 // phones lack (Esc, Tab, sticky Ctrl/Alt/Shift/Win, arrows…).
 
 import type { ControlNotice, ControlStatus, InputEvent, MetaMessage, MetaRequest, MouseButton } from './protocol';
+import { KEY_STORAGE, decodeImage, takeKeyFromHash } from './controlkey';
 import { MAX_NAME_CHARS } from './protocol';
 import type { ViewZoom } from './zoom';
 
@@ -65,6 +66,8 @@ export function noticeText(n: ControlNotice): string {
       return `Control was given to ${n.to}.`;
     case 'unavailable':
       return n.reason;
+    case 'badKey':
+      return 'This control key is no longer valid. Ask the sharer for the new QR image.';
   }
 }
 
@@ -141,10 +144,14 @@ export class RemoteControl {
   /** Touch gestures go to the sharer ("pointer") or zoom/pan the local view ("view"). */
   private gestureMode: 'pointer' | 'view' = 'pointer';
   private pausedShown = false;
+  /** The sharer's control key, once this browser was given one (QR image or scanned link). */
+  private key = localStorage.getItem(KEY_STORAGE) ?? undefined;
 
   private readonly stage = $<HTMLElement>('stage');
   private readonly screen = $<HTMLElement>('screen');
   private readonly btn = $<HTMLButtonElement>('btn-control');
+  private readonly btnKey = $<HTMLButtonElement>('btn-key');
+  private readonly keyFile = $<HTMLInputElement>('key-file');
   private readonly btnKeyboard = $<HTMLButtonElement>('btn-keyboard');
   private readonly btnGesture = $<HTMLButtonElement>('btn-gesture');
   private readonly badge = $<HTMLSpanElement>('control-badge');
@@ -160,6 +167,8 @@ export class RemoteControl {
     private readonly view: ViewZoom,
   ) {
     this.btn.onclick = () => this.onButton();
+    this.btnKey.onclick = () => this.keyFile.click();
+    this.keyFile.onchange = () => void this.onKeyImage();
     this.btnKeyboard.onclick = () => this.setKeyboard(!this.keyboardOpen);
     this.btnGesture.onclick = () => this.toggleGestureMode();
     this.stage.addEventListener('viewchange', () => this.placeCursor());
@@ -175,6 +184,11 @@ export class RemoteControl {
     this.screen.addEventListener('scroll', () => this.placeCursor());
     window.addEventListener('resize', () => this.placeCursor());
     window.visualViewport?.addEventListener('resize', () => this.syncKeyboardInset());
+    const scanned = takeKeyFromHash();
+    if (scanned) {
+      this.setKey(scanned);
+      this.toast('Control key saved. Tap Control to take control.');
+    }
     this.render();
   }
 
@@ -255,6 +269,7 @@ export class RemoteControl {
     this.status = s;
     if (s.notice) {
       this.toast(noticeText(s.notice));
+      if (s.notice.kind === 'badKey') this.setKey(undefined);
       if (s.notice.kind === 'denied' || s.notice.kind === 'tooSoon') {
         this.retryUntil = performance.now() + s.notice.retryAfterMs;
         window.setTimeout(() => this.render(), s.notice.retryAfterMs + 50);
@@ -288,7 +303,7 @@ export class RemoteControl {
           if (!this.touchMode) this.nameInput.select();
           return;
         }
-        this.send({ t: 'controlRequest' });
+        this.requestControl();
         break;
       }
       case 'pending':
@@ -308,7 +323,38 @@ export class RemoteControl {
     this.nameForm.hidden = true;
     this.nameInput.blur();
     this.send({ t: 'hello', name });
-    this.send({ t: 'controlRequest' });
+    this.requestControl();
+  }
+
+  /** Asks for control, presenting the control key when this browser has one. */
+  private requestControl(): void {
+    this.send(this.key ? { t: 'controlRequest', key: this.key } : { t: 'controlRequest' });
+  }
+
+  private setKey(key: string | undefined): void {
+    this.key = key;
+    if (key) localStorage.setItem(KEY_STORAGE, key);
+    else localStorage.removeItem(KEY_STORAGE);
+    this.render();
+  }
+
+  /** A picture was picked for "use control key image": find the key and ask with it. */
+  private async onKeyImage(): Promise<void> {
+    const file = this.keyFile.files?.[0];
+    this.keyFile.value = ''; // picking the same file again must fire `change` again
+    if (!file) return;
+    let key: string | undefined;
+    try {
+      key = await decodeImage(file);
+    } catch {
+      key = undefined;
+    }
+    if (!key) {
+      this.toast('No control key found in this image.');
+      return;
+    }
+    this.setKey(key);
+    if ((this.status?.you ?? 'none') === 'none') this.onButton();
   }
 
   private stopControl(): void {
@@ -337,12 +383,16 @@ export class RemoteControl {
         ? ['Release', 'Give control back to the sharer']
         : you === 'pending'
           ? ['Cancel', 'Withdraw the control request']
-          : ['Control', 'Ask the sharer for remote control'];
+          : this.key && s?.keyEnabled
+            ? ['Control', 'Take control with your control key']
+            : ['Control', 'Ask the sharer for remote control'];
     this.btn.textContent = label;
     this.btn.title = title;
     this.btn.setAttribute('aria-label', title);
     this.btn.classList.toggle('on', you === 'controller');
     this.btn.disabled = you === 'none' && this.retryUntil > performance.now();
+    // Offered until this browser holds a key (a rejected key is forgotten, so it comes back).
+    this.btnKey.hidden = this.btn.hidden || you !== 'none' || !s?.keyEnabled || !s.available || !!this.key;
 
     let badge = '';
     if (you === 'controller') badge = s?.paused ? '⏸ Paused — the sharer is using the mouse' : '🖱 You are in control';
