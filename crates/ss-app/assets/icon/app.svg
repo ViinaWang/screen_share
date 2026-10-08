@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- Screen Share: a monitor mirrored onto a phone, the same coral pointer on both (remote control). -->
+  <defs>
+    <linearGradient id="bg" x1="16" y1="16" x2="240" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7B61FF"/>
+      <stop offset="1" stop-color="#1FB8EE"/>
+    </linearGradient>
+    <radialGradient id="shine" cx="64" cy="40" r="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fff" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <path id="ptr" d="M0 0v31l8-7 6 12 6-3-6-11h11z" stroke-linejoin="round"/>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="58" fill="url(#bg)"/>
+  <rect x="12" y="12" width="232" height="232" rx="58" fill="url(#shine)"/>
+  <rect x="44" y="62" width="144" height="100" rx="14" fill="#fff" fill-opacity=".18" stroke="#fff" stroke-width="12"/>
+  <path d="M116 168v16M92 190h48" stroke="#fff" stroke-width="12" stroke-linecap="round"/>
+  <use href="#ptr" transform="translate(76 84) scale(1.35)" fill="#FF8A65" stroke="#FF8A65" stroke-width="3"/>
+  <rect x="150" y="106" width="68" height="114" rx="15" fill="#fff" stroke="url(#bg)" stroke-width="10"/>
+  <rect x="159" y="119" width="50" height="80" rx="6" fill="url(#bg)"/>
+  <use href="#ptr" transform="translate(174 134) scale(.85)" fill="#FF8A65" stroke="#FF8A65" stroke-width="3"/>
+  <path d="M178 209h12" stroke="url(#bg)" stroke-width="5" stroke-linecap="round"/>
+</svg>
