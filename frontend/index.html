@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="color-scheme" content="dark" />
+    <title>Screen Share</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='2' width='14' height='10' rx='1.5' fill='%2334d399'/%3E%3Crect x='5' y='13' width='6' height='1.5' fill='%2334d399'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main id="stage" class="fit">
+      <div id="screen" class="screen">
+        <video id="video" autoplay playsinline muted disablepictureinpicture></video>
+      </div>
+      <audio id="audio" autoplay></audio>
+      <!-- Touchpad-mode pointer while controlling from a touch screen. -->
+      <div id="remote-cursor" class="remote-cursor" hidden aria-hidden="true"></div>
+
+      <div id="overlay" class="overlay" role="status" aria-live="polite">
+        <div class="card">
+          <div id="spinner" class="spinner" aria-hidden="true"></div>
+          <h1 id="overlay-title">Connecting…</h1>
+          <p id="overlay-detail"></p>
+          <p id="overlay-hint" class="hint"></p>
+          <button id="retry" type="button" hidden>Retry now</button>
+        </div>
+      </div>
+
+      <header class="topbar">
+        <span id="status" class="pill" data-phase="connecting"><i></i><span id="status-text">Connecting</span></span>
+        <span id="title" class="title"></span>
+        <span id="control-badge" class="pill control-badge" hidden></span>
+        <span id="latency-badge" class="pill subtle" hidden title="Capture → display latency (p50)"></span>
+      </header>
+
+      <nav class="toolbar" aria-label="Viewer controls">
+        <div id="keys" class="keys" role="toolbar" aria-label="Special keys" hidden>
+          <button type="button" data-code="Escape">Esc</button>
+          <button type="button" data-code="Tab">Tab</button>
+          <button type="button" data-code="ControlLeft" data-mod>Ctrl</button>
+          <button type="button" data-code="AltLeft" data-mod>Alt</button>
+          <button type="button" data-code="ShiftLeft" data-mod>Shift</button>
+          <button type="button" data-code="MetaLeft" data-mod>Win</button>
+          <button type="button" data-code="ArrowLeft" aria-label="Left">←</button>
+          <button type="button" data-code="ArrowUp" aria-label="Up">↑</button>
+          <button type="button" data-code="ArrowDown" aria-label="Down">↓</button>
+          <button type="button" data-code="ArrowRight" aria-label="Right">→</button>
+          <button type="button" data-code="Backspace" aria-label="Backspace">⌫</button>
+          <button type="button" data-code="Delete">Del</button>
+          <button type="button" data-code="Enter" aria-label="Enter">⏎</button>
+        </div>
+        <button id="btn-control" type="button" hidden>Control</button>
+        <button id="btn-keyboard" type="button" hidden title="Keyboard" aria-label="Keyboard">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="6" width="20" height="12" rx="2" />
+            <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10" />
+          </svg>
+        </button>
+        <button id="btn-gesture" type="button" hidden aria-pressed="false" title="Zoom mode: gestures zoom and pan the view instead of controlling" aria-label="Zoom mode">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="10.5" cy="10.5" r="6.5" />
+            <path d="M15.5 15.5 21 21M10.5 7.5v6M7.5 10.5h6" />
+          </svg>
+        </button>
+        <button id="btn-audio" type="button" hidden title="Enable audio">🔇 Enable audio</button>
+        <button id="btn-fit" type="button" title="Toggle fit / 1:1 (F)">Fit</button>
+        <button id="btn-stats" type="button" title="Toggle statistics (S)">Stats</button>
+        <button id="btn-rotate" type="button" hidden title="Switch landscape / portrait" aria-label="Switch landscape / portrait">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="8" y="2" width="8" height="14" rx="1.5" />
+            <path d="M3 13a9 9 0 0 0 15.5 6.2" />
+            <path d="M19 15v4.5h-4.5" />
+          </svg>
+        </button>
+        <button id="btn-fullscreen" type="button" title="Fullscreen (double-click / double-tap)">Fullscreen</button>
+      </nav>
+
+      <aside id="stats" class="stats" hidden>
+        <table><tbody id="stats-body"></tbody></table>
+      </aside>
+
+      <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+      <!-- Receives the soft keyboard / IME while controlling from a touch screen. -->
+      <textarea id="kbd-sink" class="kbd-sink" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Type on the shared screen"></textarea>
+
+      <!-- Inside the stage (not a modal <dialog>) so it turns with the landscape/portrait switch. -->
+      <div id="name-form" class="overlay modal" hidden>
+        <form class="card" id="name-card">
+          <h1>Request control</h1>
+          <p>The sharer will see this name when deciding.</p>
+          <input id="name-input" name="name" maxlength="32" autocomplete="nickname" required />
+          <div class="actions">
+            <button type="button" id="name-cancel">Cancel</button>
+            <button type="submit" class="primary">Ask for control</button>
+          </div>
+        </form>
+      </div>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,640 @@
+:root {
+  --bg: #0b0d10;
+  --panel: rgba(18, 21, 26, 0.86);
+  --border: rgba(255, 255, 255, 0.09);
+  --text: #e8eaed;
+  --muted: #9aa0a6;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --bad: #f87171;
+  --info: #60a5fa;
+  /* Notch / home-indicator insets (needs viewport-fit=cover). */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  font-family: ui-sans-serif, system-ui, 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+  color: var(--text);
+  background: var(--bg);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+/* #stage is a fixed frame for the overlays; only #screen (the video) scrolls in 1:1 mode. */
+#stage {
+  --stage-w: 100vw;
+  --stage-h: 100vh;
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: var(--stage-w);
+  height: var(--stage-h);
+  overflow: hidden;
+  /* Breakpoints below follow the stage, which differs from the viewport while .rotated. */
+  container: stage / size;
+  background: #000;
+}
+
+/* Landscape / portrait switch where the real screen orientation cannot be locked (iOS):
+   turn the whole stage 90° clockwise; its top edge lands on the right side of the screen. */
+#stage.rotated {
+  --stage-w: 100vh;
+  --stage-h: 100vw;
+  --safe-top: env(safe-area-inset-right, 0px);
+  --safe-right: env(safe-area-inset-bottom, 0px);
+  --safe-bottom: env(safe-area-inset-left, 0px);
+  --safe-left: env(safe-area-inset-top, 0px);
+  transform-origin: top left;
+  transform: rotate(90deg) translateY(-100%);
+}
+
+/* Mobile browsers: 100vh includes the area behind the URL bar. */
+@supports (height: 100dvh) {
+  #stage {
+    --stage-h: 100dvh;
+  }
+
+  #stage.rotated {
+    --stage-w: 100dvh;
+  }
+}
+
+.screen {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+
+#stage.actual .screen {
+  overflow: auto;
+  place-items: start;
+}
+
+video {
+  display: block;
+  background: #000;
+}
+
+/* Positioned, not a grid item: in the grid's auto-sized row `height: 100%` resolved to the
+   video's natural aspect, so on screens wider than the picture (phones in landscape) the box grew
+   taller than the screen and the top and bottom of the picture were cut off. */
+#stage.fit video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  /* Zoom/pan (zoom.ts) transforms the video around its top-left corner. */
+  transform-origin: 0 0;
+}
+
+/* A zoomed picture must not spill under the side rail. */
+#stage.fit .screen {
+  overflow: hidden;
+}
+
+/* Touch screens: pinch/pan on the picture are handled by the page (zoom.ts), not the browser. */
+@media (pointer: coarse) {
+  #stage.fit .screen {
+    touch-action: none;
+  }
+}
+
+#stage.actual video {
+  width: auto;
+  height: auto;
+  max-width: none;
+}
+
+/* ---- overlay card for every non-live phase ---- */
+.overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: radial-gradient(ellipse at center, rgba(11, 13, 16, 0.75), rgba(11, 13, 16, 0.95));
+  transition: opacity 0.2s;
+}
+
+.overlay.hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.card {
+  max-width: min(560px, calc(var(--stage-w) - 32px));
+  padding: 28px 32px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--panel);
+  text-align: center;
+}
+
+.card h1 {
+  margin: 12px 0 6px;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.card p {
+  margin: 6px 0;
+  color: var(--muted);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.card p:empty {
+  display: none;
+}
+
+.card .hint {
+  color: var(--warn);
+  font-size: 14px;
+}
+
+.spinner {
+  width: 30px;
+  height: 30px;
+  margin: 0 auto;
+  border-radius: 50%;
+  border: 3px solid rgba(255, 255, 255, 0.15);
+  border-top-color: var(--info);
+  animation: spin 0.9s linear infinite;
+}
+
+.spinner.off {
+  display: none;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+button {
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 12px;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+@media (hover: hover) {
+  button:hover {
+    background: rgba(255, 255, 255, 0.16);
+  }
+}
+
+button:active {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+button.on {
+  border-color: var(--info);
+}
+
+#retry {
+  margin-top: 14px;
+}
+
+/* ---- top bar ---- */
+.topbar {
+  position: absolute;
+  top: calc(10px + var(--safe-top));
+  left: calc(10px + var(--safe-left));
+  right: calc(10px + var(--safe-right));
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  pointer-events: none;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.pill i {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.pill[data-phase='live'] i {
+  background: var(--ok);
+  box-shadow: 0 0 6px var(--ok);
+}
+
+.pill[data-phase='connecting'] i,
+.pill[data-phase='negotiating'] i {
+  background: var(--info);
+}
+
+.pill[data-phase='paused'] i,
+.pill[data-phase='reconnecting'] i,
+.pill[data-phase='idle'] i {
+  background: var(--warn);
+}
+
+.pill[data-phase='error'] i,
+.pill[data-phase='offline'] i {
+  background: var(--bad);
+}
+
+.pill.subtle {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.title {
+  /* Zero basis: the title gives up its space before the pills do. */
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-shadow: 0 1px 2px #000;
+}
+
+/* ---- toolbar: shown on mouse hover, or via .controls (tap / pointer activity) ---- */
+.toolbar {
+  position: absolute;
+  /* --kb-inset: height of an on-screen keyboard that overlays the page (iOS). */
+  bottom: calc(14px + var(--safe-bottom) + var(--kb-inset, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  width: max-content;
+  max-width: calc(var(--stage-w) - 20px - var(--safe-left) - var(--safe-right));
+  gap: 6px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  opacity: 0;
+  /* Invisible buttons must not swallow taps meant for the video. */
+  pointer-events: none;
+  transition: opacity 0.25s;
+}
+
+#stage.controls .toolbar,
+.toolbar:focus-within {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  #stage:hover .toolbar {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+#btn-audio:not([hidden]) {
+  color: var(--warn);
+}
+
+/* ---- remote control ---- */
+/* Touch controller: taps and drags are input for the sharer, so the browser must not pan/zoom,
+   and the toolbar stays visible (there is no "tap to show" any more). */
+#stage.touch-control {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#stage.touch-control .toolbar {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* Drags move the remote pointer, so a 1:1 view could not be panned; stats make room too. */
+#stage.touch-control #btn-fit,
+#stage.touch-control #btn-stats {
+  display: none;
+}
+
+#stage.controlling:not(.touch-control) .screen {
+  cursor: default;
+}
+
+button.primary,
+#btn-control.on {
+  border-color: var(--info);
+  background: rgba(96, 165, 250, 0.18);
+}
+
+.control-badge {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+
+.control-badge[data-role='controller'] {
+  border-color: rgba(52, 211, 153, 0.5);
+}
+
+.control-badge[data-role='pending'],
+.control-badge.paused {
+  border-color: rgba(251, 191, 36, 0.5);
+}
+
+/* Touchpad cursor: an arrow whose tip sits exactly on the pointer position. */
+.remote-cursor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 22px;
+  height: 22px;
+  pointer-events: none;
+  background: no-repeat
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 22'%3E%3Cpath d='M1 1l0 17 4.5-4.2 3.2 7 3-1.4-3.2-6.8 6.2-.3z' fill='%23fff' stroke='%23000' stroke-width='1.5' stroke-linejoin='round'/%3E%3C/svg%3E");
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.6));
+  will-change: transform;
+}
+
+/* Special keys: first, full-width row of the toolbar (scrolls sideways on narrow screens). */
+.keys {
+  display: flex;
+  flex: 1 0 100%;
+  gap: 6px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.keys button {
+  flex: none;
+}
+
+/* Focusable, but invisible and out of the way; it only collects soft-keyboard input. */
+.kbd-sink {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  resize: none;
+  font-size: 16px; /* iOS zooms into inputs below 16px */
+  pointer-events: none;
+}
+
+.toast {
+  position: absolute;
+  top: calc(52px + var(--safe-top));
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(var(--stage-w) - 40px);
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.overlay.modal {
+  background: rgba(11, 13, 16, 0.6);
+}
+
+.card input {
+  width: 100%;
+  margin-top: 10px;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 16px;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.card .actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+/* ---- stats panel ---- */
+.stats {
+  position: absolute;
+  top: calc(44px + var(--safe-top));
+  right: calc(10px + var(--safe-right));
+  max-width: calc(var(--stage-w) - 20px - var(--safe-left) - var(--safe-right));
+  max-height: calc(var(--stage-h) - 120px - var(--safe-top) - var(--safe-bottom));
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stats table {
+  border-collapse: collapse;
+}
+
+.stats th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--muted);
+  padding: 2px 14px 2px 0;
+  white-space: nowrap;
+}
+
+.stats td {
+  padding: 2px 0;
+  max-width: 340px;
+  word-break: break-all;
+}
+
+.stats tr.section th {
+  padding-top: 8px;
+  color: var(--info);
+}
+
+/* ---- touch screens: larger hit targets ---- */
+@media (pointer: coarse) {
+  button {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 10px 14px;
+    font-size: 14px;
+  }
+
+  .toolbar {
+    gap: 8px;
+    padding: 8px;
+  }
+}
+
+/* ---- narrow stage (phones in portrait) ---- */
+@container stage (max-width: 520px) {
+  .card {
+    padding: 22px 18px;
+  }
+
+  .card h1 {
+    font-size: 18px;
+  }
+
+  /* Keep all buttons on one row on a ~360 px phone. */
+  .toolbar {
+    gap: 6px;
+    padding: 6px;
+  }
+
+  .toolbar button {
+    padding: 10px 9px;
+    font-size: 13px;
+  }
+
+  .stats {
+    left: calc(10px + var(--safe-left));
+    font-size: 11px;
+  }
+
+  .stats th {
+    white-space: normal;
+  }
+
+  .stats td {
+    max-width: none;
+  }
+}
+
+/* ---- short stage (phones in landscape) ---- */
+@container stage (max-height: 480px) {
+  .overlay {
+    overflow: auto;
+  }
+
+  .card {
+    padding: 14px 22px;
+  }
+
+  .card h1 {
+    margin-top: 8px;
+    font-size: 17px;
+  }
+
+  .spinner {
+    width: 24px;
+    height: 24px;
+  }
+
+  #retry {
+    margin-top: 8px;
+  }
+}
+
+/* ---- touch screens in landscape: controls get their own space ----
+   A phone in landscape is much wider than a PC screen, so the fitted picture leaves black bars left
+   and right while the top bar and toolbar would cover its top and bottom (e.g. the taskbar). The
+   toolbar becomes a vertical rail on the right with its own reserved strip, the picture is fitted
+   into the rest, and the top bar only appears on tap. Not when the soft keyboard leaves too little
+   height: then the normal bottom toolbar is used. */
+@media (pointer: coarse) {
+  @container stage (orientation: landscape) and (min-height: 280px) {
+    .screen {
+      right: calc(var(--toolbar-w, 0px) + 16px + var(--safe-right));
+    }
+
+    .toolbar {
+      top: 50%;
+      bottom: auto;
+      left: auto;
+      right: calc(8px + var(--safe-right));
+      transform: translateY(-50%);
+      flex-direction: column;
+      flex-wrap: nowrap;
+      width: auto;
+      max-width: none;
+      max-height: calc(var(--stage-h) - 16px - var(--safe-top) - var(--safe-bottom));
+      overflow-y: auto;
+      scrollbar-width: none;
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .toolbar > button {
+      width: 100%;
+    }
+
+    .keys {
+      flex: none;
+      flex-direction: column;
+      max-width: none;
+      overflow: visible;
+    }
+
+    .topbar {
+      right: calc(var(--toolbar-w, 0px) + 24px + var(--safe-right));
+      opacity: 0;
+      transition: opacity 0.25s;
+    }
+
+    #stage.controls .topbar {
+      opacity: 1;
+    }
+
+    .stats {
+      right: calc(var(--toolbar-w, 0px) + 24px + var(--safe-right));
+    }
+
+    .toast {
+      left: calc(50% - (var(--toolbar-w, 0px) + 16px) / 2);
+      top: calc(12px + var(--safe-top));
+    }
+  }
+}

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Latency test pattern – Screen Share</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #fff;
+        color: #000;
+        font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+      }
+      main {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 28px;
+        height: 100%;
+      }
+      #ms {
+        font-size: clamp(48px, 11vw, 160px);
+        font-variant-numeric: tabular-nums;
+        letter-spacing: -0.02em;
+      }
+      canvas {
+        image-rendering: pixelated;
+      }
+      p {
+        max-width: 760px;
+        margin: 0 16px;
+        font: 14px/1.5 system-ui, sans-serif;
+        color: #444;
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <canvas id="code" aria-label="timestamp barcode"></canvas>
+      <div id="ms">--:--:--.---</div>
+      <p id="info">Synchronising with the sharer clock…</p>
+      <p>
+        Share <b>this browser window</b>, then open the viewer with <code>?measure</code> appended to its URL
+        (for example <code>http://&lt;sharer-ip&gt;:7800/?measure</code>). The viewer decodes the barcode from the
+        received video and reports glass-to-glass latency. Keep the barcode fully visible and unscaled.
+      </p>
+    </main>
+    <script type="module" src="/src/clock.ts"></script>
+  </body>
+</html>
