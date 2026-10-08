@@ -85,7 +85,16 @@ Outputs:
    button in the top-right of the title bar (moon *Dark* / sun *Light*) shows the current theme;
    clicking it switches. The choice is saved to `screen-share.ui.json` next to the executable. The
    title bar is drawn by the app, so it always matches the chosen theme.
-6. **Settings** (saved to `screen-share.config.json` next to `screen-share.exe`, applied with
+6. **Tray:** **Hide** in the title bar, or the window's close button, hides the app to the
+   notification area while sharing goes on.
+   * The tray icon gets a red dot while sharing. Its tooltip shows what is shared, how many viewers
+     are connected and who is in control.
+   * Click the icon to bring the window back. Right-click for **Stop sharing**, **Close button hides
+     to tray** (turn this off to make the close button quit) and **Quit**.
+   * While hidden, remote-control requests and an unexpected end of sharing appear as notifications.
+     Clicking one opens the window.
+   * Windows 11 may first put a new tray icon in the overflow (^) area. Drag it onto the taskbar to keep it visible.
+7. **Settings** (saved to `screen-share.config.json` next to `screen-share.exe`, applied with
    *Apply & restart network*). Nothing is written to the user profile, so the folder is portable.
    It must be writable: avoid `Program Files`, or saving fails and an error appears under Settings.
 
@@ -300,10 +309,11 @@ crates/ss-protocol   signaling + data-channel message types (mirrored in fronten
 crates/ss-signal     signaling hub, HTTP(S) server, embedded viewer assets, bin screen-share-signal
 crates/ss-core       capture (WGC), GPU convert, encoders (MF / openh264), audio (WASAPI+Opus),
                      WebRTC engine (str0m), signaling link, Sharer controller, examples/share.rs (CLI)
-crates/ss-app        GPUI desktop client (bin screen-share)
+crates/ss-app        GPUI desktop client (bin screen-share); tray icon; app icon in assets/icon/
+                     (SVG sources + generated .ico, embedded by build.rs without a resource compiler)
 frontend/            viewer (index.html), latency test pattern (clock.html), vitest + Playwright e2e
 docs/                selection report, GPUI spike, troubleshooting
-scripts/             build.ps1, firewall.ps1
+scripts/             build.ps1, firewall.ps1, make-icons.mjs (regenerates the .ico files from the SVGs)
 ```
 
 ## 9. Known limitations
