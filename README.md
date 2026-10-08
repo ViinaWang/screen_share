@@ -129,6 +129,20 @@ and the sharer decides who:
 * All viewers see who is in control. Held keys and buttons are released on every handover and
   disconnect.
 
+**Long-term control (control key).** Under *Long-term control*, **Create control key** makes a
+random 256-bit key, shown as a QR image. Use **Save image…** or **Copy image** to hand it to
+trusted viewers, for example to keep in a phone's photo album.
+
+* On the viewer page, the key button (next to **Control**) picks that image, and the viewer gets
+  control **without asking**, provided nobody else is controlling. If someone else is, the usual
+  Approve/Deny request appears. Scanning the QR with a phone camera opens the viewer page and stores
+  the key the same way.
+* The browser remembers the key, so later taps on **Control** need no image.
+* **Refresh key** makes every handed-out image useless, and **Disable** turns the feature off. Neither
+  ends the current control (use **Revoke** for that).
+* The key is kept in `screen-share.ui.json` and survives restarts. Keep the QR off the shared screen,
+  because anyone who sees it can use it.
+
 Controlling from the viewer page:
 
 * **Mouse and keyboard**: the pointer over the picture is the remote pointer. Keys are sent by
@@ -158,7 +172,8 @@ dist/screen-share-cli.exe --window "Notepad" --encoder hw --fps 60
 Other flags: `--monitor N`, `--https`, `--signal-url ws://host:7800/ws --token …`, `--sim-loss 0.05`
 (drops 5 % of outgoing RTP for recovery tests), `--audio off|auto|system`, `--max-width/--max-height`,
 `--control-dry-run` (log remote input instead of injecting it), `--control-auto-approve`.
-Remote-control decisions can be typed on stdin: `approve <viewer>`, `deny <viewer>`, `give <viewer>`, `revoke`.
+Remote-control decisions can be typed on stdin: `approve <viewer>`, `deny <viewer>`, `give <viewer>`, `revoke`,
+`key <64 hex>` (set the control key), `key` (clear it).
 
 ## 3. Low-latency design (summary)
 
@@ -244,7 +259,8 @@ delay, separate audio stream), Annex-B parsing, output sizing, IP filtering, and
 pnpm -C frontend test
 ```
 Covers the barcode codec under scaling and noise, backoff, clock sync, latency correlation, and the
-remote-control helpers (picture letterboxing, coordinate normalisation, wheel units, device names).
+remote-control helpers (picture letterboxing, coordinate normalisation, wheel units, device names,
+control-key parsing).
 
 ```bash
 pnpm -C frontend e2e
@@ -264,6 +280,18 @@ Remote control, with the CLI in dry-run mode, so no real input is injected:
   stray right-clicks, strict two-finger tap, and the Zoom mode toggle.
 
 Last run: 46/46 passed.
+
+```bash
+pnpm -C frontend e2e:controlkey
+```
+Control key, also in dry-run mode:
+* The key image from the album grants control without a prompt, and the key is remembered.
+* A valid key while someone else controls leads to an ordinary request.
+* A replaced key is rejected and forgotten.
+* A scanned link imports the key and clears it from the address bar.
+* An image without a key gets a message.
+
+Last run: 23/23 passed.
 
 ## 8. Repository layout
 
