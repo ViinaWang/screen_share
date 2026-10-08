@@ -6,4 +6,4 @@ pub mod keymap;
 pub mod state;
 
 pub use inject::{Injector, flash_window};
-pub use state::{ControlState, Notify};
+pub use state::{ControlState, KeyDecision, Notify};

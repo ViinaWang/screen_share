@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 
 use crate::clock::unix_us;
 use crate::control::inject::{cursor_on_monitor, local_input_active};
-use crate::control::{ControlState, Injector, Notify};
+use crate::control::{ControlState, Injector, KeyDecision, Notify};
 use crate::media::{EncodedAudio, MediaMsg, SourceState};
 use crate::video::EncodedVideo;
 use crate::video::pipeline::VideoControl;
@@ -62,6 +62,8 @@ pub enum ControlCmd {
     Give(ViewerId),
     /// Take control back from the current controller.
     Revoke,
+    /// Sets (or clears) the control key; viewers presenting it get control without approval.
+    SetKey(Option<String>),
 }
 
 #[derive(Debug)]
@@ -178,6 +180,8 @@ pub struct Engine {
     /// Display names by viewer (survive re-offers of the same viewer).
     names: HashMap<ViewerId, String>,
     control: ControlState,
+    /// The sharer's control key (see [`ControlCmd::SetKey`]).
+    control_key: Option<String>,
     /// Running while somebody controls the shared display.
     injector: Option<Injector>,
     /// Grant the injector last worked for; a new grant releases everything still held.
@@ -223,6 +227,7 @@ pub async fn bind(
             idle_detail: None,
             names: HashMap::new(),
             control: ControlState::default(),
+            control_key: None,
             injector: None,
             injector_grant: 0,
             control_paused: false,
@@ -873,6 +878,7 @@ impl Engine {
             controller: self.control.controller().map(|c| self.display_name(c)),
             grant: self.control.grant(),
             paused: you == ControlRole::Controller && self.control_paused,
+            key_enabled: self.control_key.is_some(),
             notice,
         }
     }
@@ -970,11 +976,33 @@ impl Engine {
                 // The controller's name appears in everybody's status.
                 self.broadcast_control(vec![]);
             }
-            MetaRequest::ControlRequest => {
+            MetaRequest::ControlRequest { key } => {
                 if self.control_monitor().is_none() {
                     let reason = self.unavailable_reason();
                     self.send_control_to(viewer, Some(ControlNotice::Unavailable { reason }));
                     return;
+                }
+                if let Some(key) = key {
+                    match self.control.check_key(viewer, self.control_key.as_deref(), &key) {
+                        KeyDecision::Reject => {
+                            info!(viewer = %viewer, "control request with an invalid key");
+                            self.send_control_to(viewer, Some(ControlNotice::BadKey));
+                            return;
+                        }
+                        KeyDecision::Grant => {
+                            let notices = self.control.give(viewer);
+                            if !notices.is_empty() {
+                                let _ = self.events.send(EngineEvent::Log(format!(
+                                    "remote control given to {} (control key)",
+                                    self.display_name(viewer)
+                                )));
+                            }
+                            self.broadcast_control(notices);
+                            return;
+                        }
+                        // Somebody else controls: an ordinary request the sharer decides on.
+                        KeyDecision::AskSharer => {}
+                    }
                 }
                 let was_pending = self.control.role(viewer) != ControlRole::None;
                 match self.control.request(viewer, Instant::now()) {
@@ -1042,6 +1070,11 @@ impl Engine {
                 }
                 None => return,
             },
+            // A new key does not end the current control; "Revoke" does that.
+            ControlCmd::SetKey(k) => {
+                self.control_key = k;
+                vec![]
+            }
         };
         self.broadcast_control(notices);
     }

@@ -190,8 +190,12 @@ pub enum MetaRequest {
     Ping { id: u32, c: f64 },
     /// Display name of the viewer, shown to the sharer (sent on connect and on rename).
     Hello { name: String },
-    /// Ask the sharer for remote control.
-    ControlRequest,
+    /// Ask the sharer for remote control. A valid control `key` (from the sharer's QR image) is
+    /// granted at once while nobody controls; otherwise the sharer approves or denies.
+    ControlRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
     /// Withdraw a pending request.
     ControlCancel,
     /// The controller gives control back.
@@ -213,6 +217,9 @@ pub const CONTROL_REQUEST_TIMEOUT_MS: u32 = 30_000;
 
 /// After a denial the same viewer may ask again only after this delay.
 pub const CONTROL_DENY_COOLDOWN_MS: u32 = 3_000;
+
+/// Length of the sharer's control key (32 random bytes, lowercase hex).
+pub const CONTROL_KEY_HEX_LEN: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -237,6 +244,8 @@ pub enum ControlNotice {
     Transferred { to: String },
     /// Remote control is not possible for the current share.
     Unavailable { reason: String },
+    /// The presented control key is not (or no longer) valid.
+    BadKey,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +262,9 @@ pub struct ControlStatus {
     /// Remote input is paused because someone is using the sharer's own mouse/keyboard.
     #[serde(default)]
     pub paused: bool,
+    /// The sharer has a control key; a viewer presenting it gets control without approval.
+    #[serde(default)]
+    pub key_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<ControlNotice>,
 }
@@ -343,13 +355,15 @@ mod tests {
             controller: Some("Alice".into()),
             grant: 4,
             paused: false,
+            key_enabled: true,
             notice: Some(ControlNotice::Transferred { to: "Bob".into() }),
         });
         assert_eq!(
             serde_json::to_value(&s).unwrap(),
             json!({"t":"control","available":true,"you":"none","controller":"Alice","grant":4,"paused":false,
-                   "notice":{"kind":"transferred","to":"Bob"}})
+                   "keyEnabled":true,"notice":{"kind":"transferred","to":"Bob"}})
         );
+        assert_eq!(serde_json::to_value(ControlNotice::BadKey).unwrap(), json!({"kind":"badKey"}));
         let d = ControlNotice::Denied { retry_after_ms: 3000 };
         assert_eq!(serde_json::to_value(&d).unwrap(), json!({"kind":"denied","retryAfterMs":3000}));
         assert_eq!(
@@ -359,7 +373,11 @@ mod tests {
 
         let parse = |v| serde_json::from_value::<MetaRequest>(v).unwrap();
         assert_eq!(parse(json!({"t":"hello","name":"Phone"})), MetaRequest::Hello { name: "Phone".into() });
-        assert_eq!(parse(json!({"t":"controlRequest"})), MetaRequest::ControlRequest);
+        assert_eq!(parse(json!({"t":"controlRequest"})), MetaRequest::ControlRequest { key: None });
+        assert_eq!(
+            parse(json!({"t":"controlRequest","key":"ab"})),
+            MetaRequest::ControlRequest { key: Some("ab".into()) }
+        );
         assert_eq!(parse(json!({"t":"controlCancel"})), MetaRequest::ControlCancel);
         assert_eq!(parse(json!({"t":"controlRelease"})), MetaRequest::ControlRelease);
         assert_eq!(

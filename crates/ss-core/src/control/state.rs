@@ -6,6 +6,8 @@
 //! * A denied viewer must wait [`CONTROL_DENY_COOLDOWN_MS`] before asking again.
 //! * Unanswered requests expire after [`CONTROL_REQUEST_TIMEOUT_MS`].
 //! * Every change of controller bumps the grant number; input carrying an older grant is dropped.
+//! * A request presenting the sharer's control key is granted at once while nobody controls;
+//!   while someone does, it is an ordinary request. A wrong key is refused.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -17,6 +19,23 @@ use ss_protocol::{CONTROL_DENY_COOLDOWN_MS, CONTROL_REQUEST_TIMEOUT_MS, ControlN
 pub struct Notify {
     pub viewer: ViewerId,
     pub notice: ControlNotice,
+}
+
+/// Outcome of a request that presents a control key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyDecision {
+    /// Valid key and nobody controls: hand control over without asking.
+    Grant,
+    /// Valid key, but someone else controls: treat as an ordinary request.
+    AskSharer,
+    /// No key configured, or the key does not match.
+    Reject,
+}
+
+/// Compares in time independent of where the inputs differ.
+fn key_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +84,18 @@ impl ControlState {
     /// Input from `viewer` stamped with grant `g` may be applied.
     pub fn accepts(&self, viewer: &ViewerId, g: u32) -> bool {
         self.controller.as_ref() == Some(viewer) && self.grant == g
+    }
+
+    /// Decides a request from `viewer` presenting `presented`, given the sharer's key `expected`.
+    pub fn check_key(&self, viewer: &ViewerId, expected: Option<&str>, presented: &str) -> KeyDecision {
+        match expected {
+            Some(k) if key_eq(k, presented) => match &self.controller {
+                None => KeyDecision::Grant,
+                Some(c) if c == viewer => KeyDecision::Grant,
+                Some(_) => KeyDecision::AskSharer,
+            },
+            _ => KeyDecision::Reject,
+        }
     }
 
     /// A viewer asks for control. `Err` carries the notice for a refused request.
@@ -292,6 +323,21 @@ mod tests {
         s.give(&v("a"));
         assert_eq!(s.request(&v("a"), t0), Ok(()), "controller asking again is a no-op");
         assert_eq!(s.role(&v("a")), ControlRole::Controller);
+    }
+
+    #[test]
+    fn control_key() {
+        let mut s = ControlState::default();
+        let key = "ab".repeat(32);
+        assert_eq!(s.check_key(&v("a"), Some(&key), &key), KeyDecision::Grant);
+        assert_eq!(s.check_key(&v("a"), Some(&key), &"ac".repeat(32)), KeyDecision::Reject);
+        assert_eq!(s.check_key(&v("a"), Some(&key), "ab"), KeyDecision::Reject);
+        assert_eq!(s.check_key(&v("a"), None, &key), KeyDecision::Reject);
+        assert_eq!(s.check_key(&v("a"), None, ""), KeyDecision::Reject);
+        // Somebody else controls: the key does not take over, the sharer decides.
+        s.give(&v("b"));
+        assert_eq!(s.check_key(&v("a"), Some(&key), &key), KeyDecision::AskSharer);
+        assert_eq!(s.check_key(&v("b"), Some(&key), &key), KeyDecision::Grant);
     }
 
     #[test]

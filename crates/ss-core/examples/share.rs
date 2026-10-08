@@ -8,7 +8,7 @@
 //! ```
 //!
 //! Remote-control decisions can be typed on stdin: `approve <viewer>`, `deny <viewer>`,
-//! `give <viewer>`, `revoke`.
+//! `give <viewer>`, `revoke`, `key <hex>` (control key), `key` (clear it).
 
 use std::net::IpAddr;
 
@@ -171,9 +171,10 @@ async fn main() -> anyhow::Result<()> {
                 (Some("deny"), Some(v)) => ControlCmd::Deny(v.into()),
                 (Some("give"), Some(v)) => ControlCmd::Give(v.into()),
                 (Some("revoke"), _) => ControlCmd::Revoke,
+                (Some("key"), k) => ControlCmd::SetKey(k.map(str::to_string)),
                 (None, _) => continue,
                 _ => {
-                    eprintln!("commands: approve <viewer> | deny <viewer> | give <viewer> | revoke");
+                    eprintln!("commands: approve <viewer> | deny <viewer> | give <viewer> | revoke | key [<hex>]");
                     continue;
                 }
             };
