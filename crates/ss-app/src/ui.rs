@@ -1,6 +1,9 @@
 //! Main window: source picker, share controls, viewer links/QR, viewer stats, settings and log.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap,VecDeque};
+use std::io::{Read,Write};
+use std::sync::Arc;
+use ss_protocol::exchange::{self,Action as ExchangeAction,Delivery,Kind,Offer};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -74,6 +77,7 @@ pub struct AppView {
     source: Option<String>,
     paused: Option<String>,
     peers: Vec<PeerInfo>,
+    received:HashMap<String,(u64,Delivery)>,
     qr_for: Option<String>,
     /// The control-key QR is on screen (hidden by default: it must not end up in the share).
     key_qr: bool,
@@ -186,6 +190,7 @@ impl AppView {
             source: None,
             paused: None,
             peers: vec![],
+            received:HashMap::new(),
             qr_for: None,
             key_qr: false,
             copied: None,
@@ -329,6 +334,7 @@ impl AppView {
     fn on_event(&mut self, ev: UiEvent, cx: &mut Context<Self>) {
         match ev {
             UiEvent::Started { urls, adapter } => {
+                self.received.clear();
                 self.push_event(format!("network ready on {adapter}"));
                 self.net = Net::Running { urls, adapter };
                 // Every (re)start begins with a fresh engine: hand it the control key again.
@@ -350,6 +356,7 @@ impl AppView {
                 self.share_error = Some(e);
             }
             UiEvent::Unshared { reason } => {
+                self.received.clear();
                 self.sharing = None;
                 self.sharing_target = None;
                 self.source = None;
@@ -367,7 +374,11 @@ impl AppView {
                 self.link = Some(s);
             }
             UiEvent::Sharer(SharerEvent::Engine(e)) => match e {
-                EngineEvent::Peers(p) => self.peers = p,
+                EngineEvent::Peers(p) => {
+                    self.received.retain(|id,(lease,_)|p.iter().any(|v|&v.viewer_id==id && v.exchange_lease==*lease && v.exchange.is_some()));
+                    self.peers=p;
+                }
+                EngineEvent::ReceivedExchange {viewer_id,lease,data} => {self.received.insert(viewer_id.clone(),(lease,data));self.push_event(format!("Received an item from {viewer_id}; choose Save or Copy in Viewers."));}
                 EngineEvent::Source(s) => match s {
                     SourceState::Started { encoder, width, height, fps } => {
                         self.source = Some(format!("{encoder} · {width}×{height} @ {fps} fps"));
@@ -878,6 +889,73 @@ impl AppView {
     }
 
     /// `wide`: a table row per viewer; otherwise two lines (name, state, control / link stats).
+    fn offer_bytes(&mut self, peer:String, lease:u64, kind:Kind, name:String, bytes:Vec<u8>, cx:&mut Context<Self>){
+        let mut raw=[0u8;16];
+        if getrandom::fill(&mut raw).is_err(){self.push_event("Could not generate a transfer ID");return;}
+        let h=raw.iter().map(|b|format!("{b:02x}")).collect::<String>();
+        let id=format!("{}-{}-{}-{}-{}",&h[..8],&h[8..12],&h[12..16],&h[16..20],&h[20..]);
+        let o=Offer{id,kind,name,size:bytes.len()};
+        if !o.valid(){self.push_event("File name or transfer size is unsupported");return;}
+        self.control(ControlCmd::Exchange(peer,lease,ExchangeAction::Offer(o,Arc::from(bytes))),cx);
+    }
+    fn offer_native_file(&mut self,peer:String,lease:u64,cx:&mut Context<Self>){
+        let prompt=cx.prompt_for_paths(PathPromptOptions{files:true,directories:false,multiple:false,prompt:Some("Choose one file to offer".into())});
+        cx.spawn(async move |this,cx|{
+            let Ok(Ok(Some(paths)))=prompt.await else{return};
+            let Some(path)=paths.into_iter().next() else{return};
+            let result=cx.background_executor().spawn(async move {
+                let file=std::fs::File::open(&path)?;
+                if !file.metadata()?.is_file(){return Err(std::io::Error::other("Choose a regular file"));}
+                let mut bytes=Vec::new();file.take((exchange::FILE_LIMIT+1) as u64).read_to_end(&mut bytes)?;
+                if bytes.len()>exchange::FILE_LIMIT{return Err(std::io::Error::other("32 MiB limit exceeded"));}
+                Ok((path.file_name().and_then(|s|s.to_str()).unwrap_or("file.bin").to_owned(),bytes))
+            }).await;
+            let _=this.update(cx,|v,cx|{match result{Ok((n,b))=>v.offer_bytes(peer,lease,Kind::File,n,b,cx),Err(e)=>v.push_event(format!("Cannot offer file: {e}"))}cx.notify();});
+        }).detach();
+    }
+    fn offer_native_text(&mut self,peer:String,lease:u64,cx:&mut Context<Self>){
+        // Ignore non-text clipboard entries (in particular, do not stringify copied file paths).
+        let Some(text)=cx.read_from_clipboard().and_then(|item|item.into_entries().find_map(|e|match e{ClipboardEntry::String(s)=>Some(s.into_text()),_=>None})) else{self.push_event("No plain text on clipboard");return};
+        self.offer_bytes(peer,lease,Kind::Text,"Clipboard text".into(),text.into_bytes(),cx);
+    }
+    fn consume_received(&mut self,peer:&str,cx:&mut Context<Self>){
+        let Some((_,item))=self.received.get(peer).cloned()else{return};
+        if item.offer.kind==Kind::Text{
+            if let Ok(s)=std::str::from_utf8(&item.bytes){cx.write_to_clipboard(ClipboardItem::new_string(s.to_owned()));self.received.remove(peer);self.push_event("Copied received text locally");}cx.notify();return;
+        }
+        let dir=std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+        // Receiver chooses the path; never use a remote name as a suggested path, and never overwrite.
+        let prompt=cx.prompt_for_new_path(&dir,Some("received.bin"));let peer=peer.to_string();
+        cx.spawn(async move |this,cx|{
+            let Ok(Ok(Some(path)))=prompt.await else{return};let transfer_id=item.offer.id.clone();
+            let result=cx.background_executor().spawn(async move{
+                let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+                f.write_all(&item.bytes).and_then(|()|f.flush())
+            }).await;
+            let _=this.update(cx,|v,cx|{match result{
+                Ok(())=>{if v.received.get(&peer).is_some_and(|(_,d)|d.offer.id==transfer_id){v.received.remove(&peer);}v.push_event("Saved received file");},
+                Err(e)=>v.push_event(format!("Could not save file (choose a new file name): {e}"))
+            }cx.notify();});
+        }).detach();
+    }
+    fn exchange_row(&self,p:&PeerInfo,cx:&mut Context<Self>)->impl IntoElement{
+        let id=p.viewer_id.clone();let lease=p.exchange_lease;let active=p.exchange.is_some();
+        let button=|label:&'static str|Button::new(SharedString::from(format!("exchange-{id}-{label}"))).xsmall().outline().label(label);
+        let p0=id.clone();let mut row=h_flex().gap_1().items_center().flex_wrap()
+            .child(div().text_xs().child(format!("{} · exchange",p.viewer_id)))
+            .child(button(if active{"Disable exchange"}else{"Enable exchange"}).on_click(cx.listener(move|v,_,_,cx|v.control(ControlCmd::Exchange(p0.clone(),lease,if active{ExchangeAction::Disable}else{ExchangeAction::Enable}),cx))));
+        if let Some(s)=&p.exchange{
+            let (p1,p2,p3)=(id.clone(),id.clone(),id.clone());
+            row=row.child(button("Offer file").on_click(cx.listener(move|v,_,_,cx|v.offer_native_file(p1.clone(),lease,cx))))
+                .child(button("Offer clipboard text").on_click(cx.listener(move|v,_,_,cx|v.offer_native_text(p2.clone(),lease,cx))))
+                .child(button("Cancel exchange").on_click(cx.listener(move|v,_,_,cx|v.control(ControlCmd::Exchange(p3.clone(),lease,ExchangeAction::Cancel),cx))));
+            if let Some(o)=&s.pending{let (pid,oid)=(id.clone(),o.id.clone());row=row.child(div().text_xs().child(format!("{} ({} bytes)",o.name,o.size)))
+                .child(button("Accept offer").on_click(cx.listener(move|v,_,_,cx|v.control(ControlCmd::Exchange(pid.clone(),lease,ExchangeAction::Accept(oid.clone())),cx))));}
+            if let Some((_,d))=self.received.get(&id){let pid=id.clone();row=row.child(button(if d.offer.kind==Kind::File{"Save received file"}else{"Copy received text"}).on_click(cx.listener(move|v,_,_,cx|v.consume_received(&pid,cx))));}
+            if !s.message.is_empty(){row=row.child(div().text_xs().child(format!("{} · {}/{} bytes",s.message,s.bytes,s.total)));}
+        }
+        row
+    }
     fn render_peers(&mut self, wide: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let can_control = matches!(self.sharing_target, Some(CaptureTarget::Monitor { .. }));
@@ -1035,6 +1113,7 @@ impl AppView {
                     )
                     .into_any_element()
             });
+            if p.state=="connected" {col=col.child(self.exchange_row(p,cx));}
         }
         col.child(div().pt_1().text_xs().text_color(theme.muted_foreground).child(if can_control {
             "Viewers can request control from the viewer page. Using your own mouse or keyboard pauses \

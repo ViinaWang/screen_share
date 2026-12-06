@@ -7,3 +7,7 @@ When H.265 is compiled in, the publisher probes NV12-to-HEVC hardware registrati
 If a driver refuses HEVC or cannot produce usable Annex-B VPS/SPS/PPS and a first random-access picture, disable HEVC for that capture pipeline and switch back to H.264. A browser that reports codec support but fails to produce a first frame or stalls requests a new session without H.265 when its codec-preferences API is available. Use viewer Stats to verify the *actual* inbound codec. Hardware enumeration, desktop capture, encoded quality, latency, and true vendor driver compatibility still need physical testing.
 
 CI builds `ss-app` twice from the same lockfile, once with the default `native-hevc` feature and once with `--no-default-features`, and reports executable byte counts in the Windows job summary. The downloadable executable is the full build.
+
+## Native file/text exchange
+
+In **Viewers**, choose **Enable exchange** for exactly one connected peer. This permission is independent of keyboard/mouse control. Click **Offer file** and choose a regular file, or **Offer clipboard text** to share plain text. The receiver must accept each offer. Inbound content stays in memory until **Save received file** or **Copy received text**; Save As never overwrites an existing file. Disabling exchange closes the data channel without stopping video. Disconnecting or changing source loses the grant. Files are limited to 32 MiB and clipboard text to 64 KiB per peer. No background clipboard sync. Unopened incoming content can be replaced by the next locally accepted offer.

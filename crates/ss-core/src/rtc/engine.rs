@@ -64,6 +64,8 @@ pub enum ControlCmd {
     Revoke,
     /// Sets (or clears) the control key; viewers presenting it must still be approved.
     SetKey(Option<String>),
+    /// Scoped to this exact peer connection; asynchronous OS pickers cannot race a reconnection.
+    Exchange(ViewerId, u64, exchange::Action),
 }
 
 #[derive(Debug)]
@@ -87,6 +89,8 @@ pub struct PeerInfo {
     pub control: ControlRole,
     /// This viewer controls, but input is paused because the sharer's own mouse/keyboard is in use.
     pub control_paused: bool,
+    pub exchange_lease: u64,
+    pub exchange: Option<exchange::Summary>,
     pub state: String,
     pub remote: Option<String>,
     pub rtt_ms: Option<f64>,
@@ -103,6 +107,7 @@ pub enum EngineEvent {
     Peers(Vec<PeerInfo>),
     /// A viewer asks for remote control (the sharer should approve or deny).
     ControlRequest { viewer_id: ViewerId, name: Option<String> },
+    ReceivedExchange { viewer_id: ViewerId, lease: u64, data: exchange::Delivery },
     Log(String),
 }
 
@@ -118,6 +123,8 @@ struct Peer {
     last_hevc: Option<bool>,
     audio_pt: Option<Pt>,
     meta: Option<ChannelId>,
+    exchange_channel: Option<ChannelId>,
+    exchange_state: exchange::Exchange,
     connected: bool,
     /// Hold back delta frames until this peer got an IDR.
     wait_keyframe: bool,
@@ -419,7 +426,10 @@ impl Engine {
                     && current.has_audio == has_audio
                 {
                     *current = share;
+                    self.control.reset();
                     for p in &mut self.peers {
+                        if let Some(id)=p.exchange_channel.take(){p.rtc.direct_api().close_data_channel(id);}
+                        p.exchange_state=Default::default();p.info.exchange=None;p.info.exchange_lease=unix_us();
                         p.wait_keyframe = true;
                     }
                     current.video.request_keyframe();
@@ -598,6 +608,9 @@ impl Engine {
     }
 
     fn offer_to(&mut self, viewer_id: &ViewerId) {
+        // An ICE/session rebuild is a new input authority even if signaling kept the same viewer ID.
+        self.control.remove_viewer(viewer_id);
+        self.sync_injector();
         self.peers.retain(|p| &p.viewer_id != viewer_id);
         let has_audio = self.share.as_ref().is_some_and(|s| s.has_audio);
         let hevc=self.share.as_ref().is_some_and(|s| s.video.hevc_available());
@@ -619,6 +632,8 @@ impl Engine {
             last_hevc: None,
             audio_pt: None,
             meta: None,
+            exchange_channel: None,
+            exchange_state: exchange::Exchange::default(),
             connected: false,
             wait_keyframe: true,
             created: Instant::now(),
@@ -627,6 +642,7 @@ impl Engine {
                 name: None,
                 control: ControlRole::None,
                 control_paused: false,
+                exchange_lease: unix_us(), exchange: None,
                 state: "negotiating".into(),
                 remote: None,
                 rtt_ms: None,
@@ -730,6 +746,10 @@ impl Engine {
         let mut requests: Vec<(ViewerId, MetaRequest)> = vec![];
         let mut opened: Vec<ViewerId> = vec![];
         for p in &mut self.peers {
+            if let Some(ch_id)=p.exchange_channel && let Some(mut ch)=p.rtc.channel(ch_id) {
+                p.exchange_state.pump(|binary,bytes|ch.buffered_amount()<256*1024 && ch.write(binary,bytes).unwrap_or(false));
+                p.info.exchange=Some(p.exchange_state.summary.clone());
+            }
             loop {
                 if !p.rtc.is_alive() {
                     break;
@@ -775,6 +795,15 @@ impl Engine {
                                 info_needed = true;
                                 opened.push(p.viewer_id.clone());
                             }
+                        Event::ChannelClose(id) if p.exchange_channel==Some(id) => {
+                            p.exchange_channel=None;p.exchange_state=Default::default();p.info.exchange=None;changed=true;
+                        }
+                        Event::ChannelData(d) if Some(d.id)==p.exchange_channel => {
+                            if let Some(data)=p.exchange_state.receive(d.binary,&d.data) {
+                                let _=self.events.send(EngineEvent::ReceivedExchange{viewer_id:p.viewer_id.clone(),lease:p.info.exchange_lease,data});
+                            }
+                            p.info.exchange=Some(p.exchange_state.summary.clone());
+                        }
                         Event::ChannelData(d) if Some(d.id) == p.meta => {
                             match serde_json::from_slice::<MetaRequest>(&d.data) {
                                 Ok(MetaRequest::Ping { id, c }) => {
@@ -862,6 +891,7 @@ impl Engine {
                     name: None,
                     control: ControlRole::None,
                     control_paused: false,
+                    exchange_lease: 0, exchange: None,
                     state: "waiting".into(),
                     remote: None,
                     rtt_ms: None,
@@ -1061,6 +1091,22 @@ impl Engine {
 
     fn handle_control_cmd(&mut self, c: ControlCmd) {
         let notices = match c {
+            ControlCmd::Exchange(viewer,lease,action)=>{
+                let Some(p)=self.peers.iter_mut().find(|p|p.viewer_id==viewer && p.info.exchange_lease==lease && p.connected) else{return};
+                match action {
+                    exchange::Action::Enable if p.exchange_channel.is_none() && p.meta.is_some()=>{
+                        let cid=p.rtc.direct_api().create_data_channel(str0m::channel::ChannelConfig{label:exchange::LABEL.into(),ordered:true,..Default::default()});
+                        p.exchange_channel=Some(cid);p.exchange_state=Default::default();p.info.exchange=Some(Default::default());
+                    }
+                    exchange::Action::Disable=>{
+                        if let Some(id)=p.exchange_channel.take(){p.rtc.direct_api().close_data_channel(id);}
+                        p.exchange_state=Default::default();p.info.exchange=None;
+                    }
+                    a if p.exchange_channel.is_some()=>p.exchange_state.action(a),
+                    _=>{}
+                }
+                self.report_peers();return;
+            }
             ControlCmd::Approve(v) => {
                 if self.control_monitor().is_none() {
                     return;

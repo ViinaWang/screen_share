@@ -60,6 +60,7 @@ export class ViewerSession {
   private sig: Signaling;
   private pc?: RTCPeerConnection;
   private meta?: RTCDataChannel;
+  private exchangeChannel?:RTCDataChannel;
   private iceServers: IceServer[] = [];
   private share?: ShareState;
   private phase: Phase = 'connecting';
@@ -208,8 +209,11 @@ export class ViewerSession {
     pc.ondatachannel = (e) => {
       if (pc !== this.pc) { e.channel.close(); return; }
       if (e.channel.label === 'exchange-v1') {
-        const ch=e.channel;ch.onopen=()=>{if(this.pc===pc)this.ev.exchange?.(ch);};
-        if(ch.readyState==='open')this.ev.exchange?.(ch);return;
+        const ch=e.channel;this.exchangeChannel=ch;
+        const activate=()=>{if(this.pc===pc && this.exchangeChannel===ch)this.ev.exchange?.(ch);};
+        ch.addEventListener('open',activate,{once:true});
+        ch.addEventListener('close',()=>{if(this.exchangeChannel===ch){this.exchangeChannel=undefined;this.ev.exchange?.(null);}},{once:true});
+        if(ch.readyState==='open')activate();return;
       }
       if (e.channel.label !== META_CHANNEL_LABEL) return;
       this.meta = e.channel;
@@ -365,7 +369,7 @@ export class ViewerSession {
     clearTimeout(this.disconnectTimer);
     clearInterval(this.pingTimer);
     if (this.pc) {
-      this.ev.exchange?.(null);
+      this.exchangeChannel=undefined;this.ev.exchange?.(null);
       this.pc.ondatachannel=null;
       this.pc.onicecandidate=null;
       this.pc.ontrack = null;

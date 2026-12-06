@@ -195,6 +195,7 @@ async fn main() -> anyhow::Result<()> {
                         p.remote.as_ref().map(|r| format!("@{r}")).unwrap_or_default())).collect::<Vec<_>>().join(", ");
                     if s != last_peers { println!("viewers: [{s}]"); last_peers = s; }
                 }
+                Some(SharerEvent::Engine(EngineEvent::ReceivedExchange{viewer_id,data,..})) => println!("received an item from {viewer_id}: {} bytes",data.bytes.len()),
                 Some(SharerEvent::Engine(EngineEvent::Source(s))) => println!("source: {s:?}"),
                 Some(e) => println!("{e:?}"),
                 None => break,

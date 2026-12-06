@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
 const base='http://127.0.0.1:17800';
 const browser=await chromium.launch({channel:'chrome',headless:true,args:['--autoplay-policy=no-user-gesture-required']});
+const host=await browser.newPage(),view=await browser.newPage();
+for(const [label,page] of [['host',host],['viewer',view]])page.on('pageerror',err=>console.log(label,'page error',err.message));
 try {
- const host=await browser.newPage(),view=await browser.newPage();
  await host.addInitScript(()=>{navigator.mediaDevices.getDisplayMedia=async()=>{const canvas=document.createElement('canvas');canvas.width=320;canvas.height=180;
    const c=canvas.getContext('2d');let n=0;const draw=()=>{c.fillStyle=n++%2?'#ffc857':'#d27d89';c.fillRect(0,0,320,180);};draw();
    const interval=setInterval(draw,50);const s=canvas.captureStream(20);window.__fixture={s,interval};return s;};});
@@ -28,4 +29,8 @@ try {
  assert.equal(await peer.locator('section').count(),0);
  await host.locator('#stop').click();await view.waitForFunction(()=>window.__viewer.currentPhase==='idle'||window.__viewer.currentPhase==='offline');
  assert.equal(await host.evaluate(()=>window.__fixture.s.getTracks().every(t=>t.readyState==='ended')),true);console.log('PASS: explicit admission, media, separate exchange consent, text + multi-chunk file, stop.');
+} catch(error){
+ console.log('Host session:',await host.locator('#status').textContent(),'viewer phases:',await view.locator('#status-text').textContent());
+ console.log('Exchange statuses:',await host.locator('section [role=status]').allTextContents(),await view.locator('#exchange-mount [role=status]').allTextContents());
+ throw error;
 } finally {await browser.close();}

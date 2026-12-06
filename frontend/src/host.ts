@@ -5,9 +5,9 @@ import type {IceServer} from './protocol';
 const el=<T extends HTMLElement>(id:string)=>document.getElementById(id) as T;
 const form=el<HTMLFormElement>('host-form'),start=el<HTMLButtonElement>('start'),stop=el<HTMLButtonElement>('stop'),preview=el<HTMLVideoElement>('preview'),status=el<HTMLElement>('status');
 const peers=new Map<string,Peer>(); let stream:MediaStream|undefined, sock:WebSocket|undefined, generation=0, ice:IceServer[]=[];
-type Peer={id:string;row:HTMLElement;state:HTMLElement;view:boolean;exchange:boolean;pc?:RTCPeerConnection;attempt:number;dispose?:()=>void;epoch:number;queue:RTCIceCandidateInit[];busy:boolean};
+type Peer={id:string;row:HTMLElement;state:HTMLElement;view:boolean;exchange:boolean;pc?:RTCPeerConnection;exchangeCh?:RTCDataChannel;attempt:number;dispose?:()=>void;epoch:number;queue:RTCIceCandidateInit[];busy:boolean};
 const send=(o:unknown)=>{if(sock?.readyState===WebSocket.OPEN)sock.send(JSON.stringify(o));};
-function closePc(p:Peer){p.epoch++;p.busy=false;p.queue=[];p.dispose?.();p.dispose=undefined;if(p.pc){p.pc.onconnectionstatechange=null;p.pc.close();p.pc=undefined;}}
+function closePc(p:Peer){p.epoch++;p.busy=false;p.queue=[];p.dispose?.();p.dispose=undefined;p.exchangeCh?.close();p.exchangeCh=undefined;if(p.pc){p.pc.onconnectionstatechange=null;p.pc.close();p.pc=undefined;}}
 function drop(p:Peer){closePc(p);p.row.remove();peers.delete(p.id);}
 function shutdown(reason:string){generation++;const s=sock;sock=undefined;if(s?.readyState===WebSocket.OPEN)s.send(JSON.stringify({type:'shareState',share:{state:'idle',hasAudio:false}}));s?.close();
  for(const p of [...peers.values()])drop(p);for(const t of stream?.getTracks()??[])t.stop();stream=undefined;preview.srcObject=null;start.disabled=false;stop.disabled=true;status.textContent=reason;}
@@ -19,7 +19,8 @@ function peer(id:string){
  const btn=(name:string,fn:()=>void)=>{const b=document.createElement('button');b.type='button';b.textContent=name;b.onclick=fn;row.append(b);return b;};
  const allow=btn('Allow viewing',()=>{if(p.view)return;p.view=true;allow.disabled=true;enable.disabled=false;void offer(p);});
  const enable=btn('Enable file/text exchange',()=>{if(!p.view)return;p.exchange=!p.exchange;enable.textContent=p.exchange?'Disable exchange':'Enable file/text exchange';
-   if(!p.exchange){p.dispose?.();p.dispose=undefined;}void offer(p);});enable.disabled=true;
+   if(!p.exchange){p.dispose?.();p.dispose=undefined;p.exchangeCh?.close();p.exchangeCh=undefined;}
+   else if(p.pc)openExchange(p,p.pc);});enable.disabled=true;
  btn('Disconnect / deny',()=>{drop(p);send({type:'viewerError',viewerId:id,code:'unauthorized',message:'The host declined or ended this viewer session.'});});
  return p;
 }
@@ -29,6 +30,11 @@ function gather(pc:RTCPeerConnection){return new Promise<void>((resolve,reject)=
  const timer=setTimeout(()=>{done();if(pc.localDescription?.sdp.includes('a=candidate:'))resolve();else reject(new Error('No ICE route gathered.'));},8000);
  pc.addEventListener('icegatheringstatechange',on);on();
 });}
+function openExchange(p:Peer,pc:RTCPeerConnection){
+  if(p.exchangeCh || p.pc!==pc || !p.exchange)return;
+  const ch=pc.createDataChannel(EXCHANGE_LABEL,{ordered:true});p.exchangeCh=ch;
+  ch.onopen=()=>{if(p.pc===pc && p.exchangeCh===ch && p.exchange)p.dispose=mountExchange(p.row,ch,'viewer '+p.id);else ch.close();};
+}
 async function offer(p:Peer){
  if(!stream || !p.view)return;closePc(p);const epoch=p.epoch;const pc=new RTCPeerConnection({iceServers:ice,bundlePolicy:'max-bundle'});p.pc=pc;p.busy=true;
  try{
@@ -40,7 +46,7 @@ async function offer(p:Peer){
   }
   const meta=pc.createDataChannel('meta');meta.onopen=()=>{if(pc!==p.pc)return;meta.send(JSON.stringify({t:'control',available:false,you:'none',grant:0,paused:false,keyEnabled:false}));};
   meta.onmessage=e=>{if(pc!==p.pc || typeof e.data!=='string'||e.data.length>256)return;try{const m=JSON.parse(e.data);if(m.t==='ping'&&Number.isSafeInteger(m.id)&&Number.isFinite(m.c))meta.send(JSON.stringify({t:'pong',id:m.id,c:m.c,serverUs:Math.round((performance.timeOrigin+performance.now())*1000)}));}catch{/* not a clock probe */}};
-  if(p.exchange){const ch=pc.createDataChannel(EXCHANGE_LABEL,{ordered:true});ch.onopen=()=>{if(p.pc===pc&&p.exchange)p.dispose=mountExchange(p.row,ch,'viewer '+p.id);else ch.close();};}
+  if(p.exchange)openExchange(p,pc);
   pc.onconnectionstatechange=()=>{if(pc!==p.pc)return;p.state.textContent='Viewing: '+pc.connectionState;if(pc.connectionState==='failed' && p.attempt===0){p.attempt++;void offer(p);}};
   await pc.setLocalDescription(await pc.createOffer());await gather(pc);if(p.pc!==pc)return;
   send({type:'offer',viewerId:p.id,sdp:pc.localDescription!.sdp});p.state.textContent='Connecting…';

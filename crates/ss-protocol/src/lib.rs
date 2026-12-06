@@ -8,6 +8,8 @@
 //! The TypeScript mirror of these types lives in `frontend/src/protocol.ts` and must be kept in sync
 //! (the `json_shapes` test below pins the wire format).
 
+pub mod exchange;
+
 use serde::{Deserialize, Serialize};
 
 /// Protocol version, sent in `welcome` so mismatched viewer bundles can be detected.
