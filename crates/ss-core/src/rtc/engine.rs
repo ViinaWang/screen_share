@@ -62,7 +62,7 @@ pub enum ControlCmd {
     Give(ViewerId),
     /// Take control back from the current controller.
     Revoke,
-    /// Sets (or clears) the control key; viewers presenting it get control without approval.
+    /// Sets (or clears) the control key; viewers presenting it must still be approved.
     SetKey(Option<String>),
 }
 
@@ -989,25 +989,14 @@ impl Engine {
                             self.send_control_to(viewer, Some(ControlNotice::BadKey));
                             return;
                         }
-                        KeyDecision::Grant => {
-                            let notices = self.control.give(viewer);
-                            if !notices.is_empty() {
-                                let _ = self.events.send(EngineEvent::Log(format!(
-                                    "remote control given to {} (control key)",
-                                    self.display_name(viewer)
-                                )));
-                            }
-                            self.broadcast_control(notices);
-                            return;
-                        }
-                        // Somebody else controls: an ordinary request the sharer decides on.
+                        // A valid invitation identifies the request; only a local approval grants control.
                         KeyDecision::AskSharer => {}
                     }
                 }
                 let was_pending = self.control.role(viewer) != ControlRole::None;
                 match self.control.request(viewer, Instant::now()) {
                     Ok(()) if was_pending => self.send_control_to(viewer, None),
-                    Ok(()) if self.cfg.control_auto_approve => {
+                    Ok(()) if self.cfg.control_auto_approve && self.cfg.control_dry_run => {
                         let notices = self.control.approve(viewer).unwrap_or_default();
                         self.broadcast_control(notices);
                     }

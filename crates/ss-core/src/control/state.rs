@@ -6,8 +6,7 @@
 //! * A denied viewer must wait [`CONTROL_DENY_COOLDOWN_MS`] before asking again.
 //! * Unanswered requests expire after [`CONTROL_REQUEST_TIMEOUT_MS`].
 //! * Every change of controller bumps the grant number; input carrying an older grant is dropped.
-//! * A request presenting the sharer's control key is granted at once while nobody controls;
-//!   while someone does, it is an ordinary request. A wrong key is refused.
+//! * A valid invitation still needs local approval; a wrong key is refused.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -24,9 +23,7 @@ pub struct Notify {
 /// Outcome of a request that presents a control key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyDecision {
-    /// Valid key and nobody controls: hand control over without asking.
-    Grant,
-    /// Valid key, but someone else controls: treat as an ordinary request.
+    /// The invitation is valid, but control still needs the local host’s consent.
     AskSharer,
     /// No key configured, or the key does not match.
     Reject,
@@ -87,13 +84,9 @@ impl ControlState {
     }
 
     /// Decides a request from `viewer` presenting `presented`, given the sharer's key `expected`.
-    pub fn check_key(&self, viewer: &ViewerId, expected: Option<&str>, presented: &str) -> KeyDecision {
+    pub fn check_key(&self, _viewer: &ViewerId, expected: Option<&str>, presented: &str) -> KeyDecision {
         match expected {
-            Some(k) if key_eq(k, presented) => match &self.controller {
-                None => KeyDecision::Grant,
-                Some(c) if c == viewer => KeyDecision::Grant,
-                Some(_) => KeyDecision::AskSharer,
-            },
+            Some(k) if key_eq(k, presented) => KeyDecision::AskSharer,
             _ => KeyDecision::Reject,
         }
     }
@@ -329,7 +322,7 @@ mod tests {
     fn control_key() {
         let mut s = ControlState::default();
         let key = "ab".repeat(32);
-        assert_eq!(s.check_key(&v("a"), Some(&key), &key), KeyDecision::Grant);
+        assert_eq!(s.check_key(&v("a"), Some(&key), &key), KeyDecision::AskSharer);
         assert_eq!(s.check_key(&v("a"), Some(&key), &"ac".repeat(32)), KeyDecision::Reject);
         assert_eq!(s.check_key(&v("a"), Some(&key), "ab"), KeyDecision::Reject);
         assert_eq!(s.check_key(&v("a"), None, &key), KeyDecision::Reject);
@@ -337,7 +330,7 @@ mod tests {
         // Somebody else controls: the key does not take over, the sharer decides.
         s.give(&v("b"));
         assert_eq!(s.check_key(&v("a"), Some(&key), &key), KeyDecision::AskSharer);
-        assert_eq!(s.check_key(&v("b"), Some(&key), &key), KeyDecision::Grant);
+        assert_eq!(s.check_key(&v("b"), Some(&key), &key), KeyDecision::AskSharer);
     }
 
     #[test]

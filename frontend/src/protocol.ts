@@ -90,7 +90,7 @@ export interface ControlStatus {
   grant: number;
   /** Remote input is paused because someone uses the sharer's own mouse/keyboard. */
   paused: boolean;
-  /** The sharer has a control key; presenting it gives control without approval. */
+  /** The sharer has a control key; presenting it does not skip local approval. */
   keyEnabled: boolean;
   notice?: ControlNotice;
 }

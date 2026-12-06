@@ -10,6 +10,7 @@
 
 import type { ControlNotice, ControlStatus, InputEvent, MetaMessage, MetaRequest, MouseButton } from './protocol';
 import { KEY_STORAGE, decodeImage, takeKeyFromHash } from './controlkey';
+import { chordEvents, parseChord, readShortcuts } from './shortcuts';
 import { MAX_NAME_CHARS } from './protocol';
 import type { ViewZoom } from './zoom';
 
@@ -97,7 +98,7 @@ const TWO_TAP_AFTER_SCROLL_MS = 600;
 const TAP_SLOP_PX = 8;
 const LONG_PRESS_MS = 550;
 const DOUBLE_TAP_MS = 320;
-const TOUCHPAD_SPEED = 1.3;
+
 /** Wheel units per pixel of two-finger movement. */
 const TOUCH_SCROLL = 2.5;
 /** Ignore the sharer's pointer reports this long after a local move (they echo our own moves). */
@@ -122,7 +123,10 @@ export class RemoteControl {
   private retryUntil = 0;
   private cursor = { x: 0.5, y: 0.5 };
   private lastLocalMove = 0;
-  private movePending = false;
+  private moveFrame?: number;
+  private speed = 1.3;
+  private shortcuts: string[] = [];
+  private readonly layout = $<HTMLDialogElement>('layout-dialog');
   private wheel = { x: 0, y: 0 };
   private heldKeys = new Set<string>();
   private stickyMods = new Set<string>();
@@ -145,7 +149,7 @@ export class RemoteControl {
   private gestureMode: 'pointer' | 'view' = 'pointer';
   private pausedShown = false;
   /** The sharer's control key, once this browser was given one (QR image or scanned link). */
-  private key = localStorage.getItem(KEY_STORAGE) ?? undefined;
+  private key?: string;
 
   private readonly stage = $<HTMLElement>('stage');
   private readonly screen = $<HTMLElement>('screen');
@@ -166,6 +170,9 @@ export class RemoteControl {
     private readonly send: (req: MetaRequest) => boolean,
     private readonly view: ViewZoom,
   ) {
+    // Invitations are secrets, not permanent preferences. Remove versions stored by older viewers.
+    try { localStorage.removeItem(KEY_STORAGE); this.key = sessionStorage.getItem(KEY_STORAGE) ?? undefined; } catch { /* private mode */ }
+    this.bindLayout();
     this.btn.onclick = () => this.onButton();
     this.btnKey.onclick = () => this.keyFile.click();
     this.keyFile.onchange = () => void this.onKeyImage();
@@ -187,7 +194,7 @@ export class RemoteControl {
     const scanned = takeKeyFromHash();
     if (scanned) {
       this.setKey(scanned);
-      this.toast('Control key saved. Tap Control to take control.');
+      this.toast('Invitation loaded for this tab. The sharer still approves control.');
     }
     this.render();
   }
@@ -239,14 +246,15 @@ export class RemoteControl {
   // ---- messages ----
 
   onChannel(open: boolean): void {
+    const was = this.active;
     this.channelOpen = open;
     if (open) {
       const name = localStorage.getItem(NAME_KEY);
       if (name) this.send({ t: 'hello', name });
     } else {
       // A new connection starts without control state; the sharer re-sends it after connect.
-      const was = this.active;
       this.status = undefined;
+      this.retryUntil = 0;
       if (was) this.stopControl();
     }
     this.render();
@@ -284,7 +292,7 @@ export class RemoteControl {
   }
 
   private input(e: InputEvent): void {
-    if (this.active) this.send({ t: 'input', g: this.status!.grant, e });
+    if (this.active && (!this.status?.paused || e.k === 'releaseAll')) this.send({ t: 'input', g: this.status!.grant, e });
   }
 
   // ---- request / release ----
@@ -333,8 +341,7 @@ export class RemoteControl {
 
   private setKey(key: string | undefined): void {
     this.key = key;
-    if (key) localStorage.setItem(KEY_STORAGE, key);
-    else localStorage.removeItem(KEY_STORAGE);
+    try { if (key) sessionStorage.setItem(KEY_STORAGE, key); else sessionStorage.removeItem(KEY_STORAGE); } catch { /* keep in memory */ }
     this.render();
   }
 
@@ -354,10 +361,15 @@ export class RemoteControl {
       return;
     }
     this.setKey(key);
-    if ((this.status?.you ?? 'none') === 'none') this.onButton();
+    this.toast('Invitation loaded for this tab. Choose Request control when ready.');
   }
 
   private stopControl(): void {
+    if (this.layout.open) this.layout.close();
+    if (this.moveFrame !== undefined) cancelAnimationFrame(this.moveFrame);
+    this.moveFrame = undefined;
+    this.wheel = { x: 0, y: 0 };
+    this.lastTapEnd = -Infinity;
     this.setKeyboard(false);
     this.heldKeys.clear();
     this.stickyMods.clear();
@@ -383,9 +395,7 @@ export class RemoteControl {
         ? ['Release', 'Give control back to the sharer']
         : you === 'pending'
           ? ['Cancel', 'Withdraw the control request']
-          : this.key && s?.keyEnabled
-            ? ['Control', 'Take control with your control key']
-            : ['Control', 'Ask the sharer for remote control'];
+          : ['Request control', 'Request control of the shared screen'];
     this.btn.textContent = label;
     this.btn.title = title;
     this.btn.setAttribute('aria-label', title);
@@ -407,6 +417,7 @@ export class RemoteControl {
     this.stage.classList.toggle('touch-control', active && touch);
     // Touch control needs the whole picture on screen (drags move the pointer, they cannot pan).
     if (active && touch && this.stage.classList.contains('actual')) $<HTMLButtonElement>('btn-fit').click();
+    $<HTMLButtonElement>('btn-layout').hidden = !active;
     this.btnKeyboard.hidden = !(active && touch);
     this.btnGesture.hidden = !(active && touch);
     this.btnGesture.classList.toggle('on', this.gestureMode === 'view');
@@ -418,7 +429,9 @@ export class RemoteControl {
     this.placeCursor();
     this.syncKeyboardInset();
     for (const b of this.keys.querySelectorAll<HTMLButtonElement>('[data-mod]')) {
-      b.classList.toggle('on', this.stickyMods.has(b.dataset.code!));
+      const selected = this.stickyMods.has(b.dataset.code!);
+      b.classList.toggle('on', selected);
+      b.setAttribute('aria-pressed', String(selected));
     }
   }
 
@@ -450,16 +463,16 @@ export class RemoteControl {
   private queueMove(): void {
     this.lastLocalMove = performance.now();
     this.placeCursor();
-    if (this.movePending) return;
-    this.movePending = true;
-    requestAnimationFrame(() => {
-      this.movePending = false;
+    if (this.moveFrame !== undefined) return;
+    this.moveFrame = requestAnimationFrame(() => {
+      this.moveFrame = undefined;
       this.input({ k: 'move', x: this.cursor.x, y: this.cursor.y });
     });
   }
 
   private flushMove(): void {
-    this.movePending = false;
+    if (this.moveFrame !== undefined) cancelAnimationFrame(this.moveFrame);
+    this.moveFrame = undefined;
     this.input({ k: 'move', x: this.cursor.x, y: this.cursor.y });
   }
 
@@ -484,7 +497,7 @@ export class RemoteControl {
 
   /** Pointer events on UI elements stay local. */
   private isUi(target: EventTarget | null): boolean {
-    return target instanceof Element && !!target.closest('.toolbar, .topbar, .stats, .keys, .toast, #name-form, .overlay:not(.hidden)');
+    return target instanceof Element && !!target.closest('.toolbar, .topbar, .stats, .keys, .toast, dialog, #name-form, .overlay:not(.hidden)');
   }
 
   private bindPointer(): void {
@@ -495,6 +508,7 @@ export class RemoteControl {
       if (e.pointerType === 'touch' && !this.touchForwarding) return;
       e.preventDefault();
       if (e.pointerType === 'touch') return this.touchDown(e);
+      this.screen.focus({preventScroll:true});
       stage.setPointerCapture(e.pointerId);
       this.mouseMove(e);
       this.flushMove();
@@ -643,8 +657,8 @@ export class RemoteControl {
     }
     const r = this.picture();
     this.cursor = {
-      x: clamp01(this.cursor.x + (dx * TOUCHPAD_SPEED) / Math.max(1, r.w)),
-      y: clamp01(this.cursor.y + (dy * TOUCHPAD_SPEED) / Math.max(1, r.h)),
+      x: clamp01(this.cursor.x + (dx * this.speed) / Math.max(1, r.w)),
+      y: clamp01(this.cursor.y + (dy * this.speed) / Math.max(1, r.h)),
     };
     // Zoomed in: the view follows the cursor so it never disappears off screen.
     this.view.ensureVisible(r.x + this.cursor.x * r.w, r.y + this.cursor.y * r.h);
@@ -680,11 +694,56 @@ export class RemoteControl {
     }
   }
 
+  private bindLayout(): void {
+    const list = $<HTMLElement>('shortcut-list');
+    const input = $<HTMLInputElement>('shortcut-input');
+    const slider = $<HTMLInputElement>('touch-speed');
+    const error = $<HTMLElement>('shortcut-error');
+    let raw: string | null = null;
+    try {
+      raw = localStorage.getItem('ss.shortcuts');
+      const saved = Number(localStorage.getItem('ss.touchSpeed'));
+      if (Number.isFinite(saved) && saved >= 0.5 && saved <= 2.5) this.speed = saved;
+    } catch { /* preferences are optional */ }
+    this.shortcuts = readShortcuts(raw);
+    slider.value = String(Math.round(this.speed*100));
+    slider.oninput = () => { this.speed = Number(slider.value)/100; try { localStorage.setItem('ss.touchSpeed',String(this.speed)); } catch { /* optional */ } };
+    const save = () => { try { localStorage.setItem('ss.shortcuts',JSON.stringify(this.shortcuts)); } catch { /* optional */ } };
+    const draw = () => {
+      list.replaceChildren();
+      for (const name of this.shortcuts) {
+        const row = document.createElement('div'), run = document.createElement('button'), remove = document.createElement('button');
+        run.type = remove.type = 'button'; run.textContent = name; remove.textContent='Remove'; remove.setAttribute('aria-label', 'Remove '+name);
+        run.onclick = () => {
+          if (!this.active || this.status?.paused) return;
+          const codes=parseChord(name); if (!codes) return;
+          for (const event of chordEvents(codes,new Set([...this.stickyMods,...this.heldKeys]))) this.input(event);
+          this.toast('Sent '+name);
+        };
+        remove.onclick = () => { this.shortcuts=this.shortcuts.filter(x=>x!==name); save(); draw(); };
+        row.append(run,remove); list.append(row);
+      }
+    };
+    $<HTMLButtonElement>('btn-layout').onclick = () => {
+      if (!this.active) return;
+      this.heldKeys.clear(); this.stickyMods.clear(); this.input({k:'releaseAll'}); this.render();
+      error.textContent=''; draw(); this.layout.showModal();
+    };
+    $<HTMLButtonElement>('close-layout').onclick=()=>this.layout.close();
+    $<HTMLFormElement>('shortcut-form').onsubmit=e=>{
+      e.preventDefault(); const name=input.value.trim(); const codes=parseChord(name);
+      if (!codes) {error.textContent='Use a chord such as Ctrl+Shift+S or Alt+F4.'; return;}
+      if (this.shortcuts.some(x=>parseChord(x)?.join()===codes.join()) || this.shortcuts.length>=8) {error.textContent='Already present or all eight slots are filled.';return;}
+      this.shortcuts.push(name); input.value='';error.textContent='';save();draw();
+    };
+  }
+
   // ---- hardware keyboard (desktop) ----
 
   private bindKeyboard(): void {
     const forward = (e: KeyboardEvent, down: boolean) => {
-      if (!this.active || !e.code || !this.nameForm.hidden || e.target === this.sink) return;
+      if (!this.active || !e.code || !this.nameForm.hidden || e.target === this.sink || this.layout.open || e.isComposing || e.keyCode === 229) return;
+      if (e.target instanceof Element && e.target.closest('input, textarea, select, button, [contenteditable=true], dialog')) return;
       e.preventDefault();
       e.stopPropagation();
       if (down) this.heldKeys.add(e.code);
@@ -697,7 +756,9 @@ export class RemoteControl {
     const releaseAll = () => {
       if (!this.active) return;
       this.heldKeys.clear();
+      this.stickyMods.clear();
       this.input({ k: 'releaseAll' });
+      this.render();
     };
     window.addEventListener('blur', releaseAll);
     document.addEventListener('visibilitychange', () => {

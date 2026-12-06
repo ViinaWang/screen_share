@@ -10,7 +10,7 @@
   </head>
   <body>
     <main id="stage" class="fit">
-      <div id="screen" class="screen">
+      <div id="screen" class="screen" tabindex="-1" aria-label="Shared screen">
         <video id="video" autoplay playsinline muted disablepictureinpicture></video>
       </div>
       <audio id="audio" autoplay></audio>
@@ -35,6 +35,7 @@
       </header>
 
       <nav class="toolbar" aria-label="Viewer controls">
+        <button id="btn-layout" type="button" hidden aria-haspopup="dialog">Keypad</button>
         <div id="keys" class="keys" role="toolbar" aria-label="Special keys" hidden>
           <button type="button" data-code="Escape">Esc</button>
           <button type="button" data-code="Tab">Tab</button>
@@ -87,6 +88,14 @@
         <table><tbody id="stats-body"></tbody></table>
       </aside>
 
+      <dialog id="layout-dialog" aria-labelledby="layout-title">
+        <h2 id="layout-title">Custom keypad</h2><p>Tap a shortcut to send it. Create up to eight shortcuts using Ctrl, Alt, Shift or Meta with a key.</p>
+        <div id="shortcut-list"></div>
+        <form id="shortcut-form"><label>New shortcut <input id="shortcut-input" maxlength="64" placeholder="Ctrl+Shift+S" autocomplete="off"></label>
+        <button>Add</button><p id="shortcut-error" role="status"></p></form>
+        <label>Touchpad speed <input id="touch-speed" type="range" min="50" max="250" step="10" value="130"></label>
+        <button type="button" id="close-layout">Done</button>
+      </dialog>
       <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
       <!-- Receives the soft keyboard / IME while controlling from a touch screen. -->

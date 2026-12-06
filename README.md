@@ -138,19 +138,7 @@ and the sharer decides who:
 * All viewers see who is in control. Held keys and buttons are released on every handover and
   disconnect.
 
-**Long-term control (control key).** Under *Long-term control*, **Create control key** makes a
-random 256-bit key, shown as a QR image. Use **Save image…** or **Copy image** to hand it to
-trusted viewers, for example to keep in a phone's photo album.
-
-* On the viewer page, the key button (next to **Control**) picks that image, and the viewer gets
-  control **without asking**, provided nobody else is controlling. If someone else is, the usual
-  Approve/Deny request appears. Scanning the QR with a phone camera opens the viewer page and stores
-  the key the same way.
-* The browser remembers the key, so later taps on **Control** need no image.
-* **Refresh key** makes every handed-out image useless, and **Disable** turns the feature off. Neither
-  ends the current control (use **Revoke** for that).
-* The key is kept in `screen-share.ui.json` and survives restarts. Keep the QR off the shared screen,
-  because anyone who sees it can use it.
+**Viewer invitations.** The QR image opens the viewer page; it is not a permanent remote-control grant. Importing the image does not submit a request. Select **Request control** and identify yourself. The sharer can approve, deny, or revoke at any time. A valid QR never displaces another controller. The invitation stays in the current browser tab only. Refresh or disable it on the host to invalidate old copies. Do not display secret QR codes on a shared screen.
 
 Controlling from the viewer page:
 
@@ -294,7 +282,7 @@ Last run: 46/46 passed.
 pnpm -C frontend e2e:controlkey
 ```
 Control key, also in dry-run mode:
-* The key image from the album grants control without a prompt, and the key is remembered.
+* Importing an invitation grants no control. Each request needs host approval; the key lasts only for the tab.
 * A valid key while someone else controls leads to an ordinary request.
 * A replaced key is rejected and forgotten.
 * A scanned link imports the key and clears it from the address bar.

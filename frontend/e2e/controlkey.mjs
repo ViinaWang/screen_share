@@ -54,7 +54,7 @@ async function until(fn, timeoutMs = 5000) {
 
 const ctl = (page) => page.evaluate(() => window.__control.state ?? null);
 const viewerId = (page) => page.evaluate(() => window.__viewer.viewerId);
-const storedKey = (page) => page.evaluate(() => localStorage.getItem('ss.controlKey'));
+const storedKey = (page) => page.evaluate(() => sessionStorage.getItem('ss.controlKey'));
 const toast = (page) => page.evaluate(() => {
   const t = document.getElementById('toast');
   return t.hidden ? '' : t.textContent;
@@ -95,22 +95,15 @@ async function main() {
   await A.page.mouse.move(480, 300);
   check('key set: key button offered', await visible(A.page, 'btn-key'));
 
-  // Album image → control at once, no request reaches the sharer.
+  // Selecting an image imports an invitation, not an input grant.
   const r0 = requests();
-  await A.page.mouse.move(480, 300);
   await A.page.locator('#key-file').setInputFiles(fixture);
-  check('key image grants control', (await until(async () => (await ctl(A.page))?.you === 'controller')) === true);
-  check('…without asking the sharer', requests() === r0);
-  check('key remembered', (await storedKey(A.page)) === KEY);
-  check('key button hidden once a key is held', !(await visible(A.page, 'btn-key')));
-  check('sharer log says control key', /remote control given to .* \(control key\)/.test(out));
-
-  // Release and ask again: still no prompt (key remembered across requests).
+  check('key stays in this tab', !!(await until(async()=>await storedKey(A.page)===KEY)));
+  check('import did not request or grant control', requests()===r0 && (await ctl(A.page))?.you === 'none');
   await clickControl(A.page);
-  await until(async () => (await ctl(A.page))?.you === 'none');
-  await clickControl(A.page);
-  check('again with the remembered key', (await until(async () => (await ctl(A.page))?.you === 'controller')) === true);
-  check('…still without asking', requests() === r0);
+  check('valid invitation waits for approval', !!(await until(async () => (await ctl(A.page))?.you === 'pending')));
+  command(`approve ${await viewerId(A.page)}`);
+  check('host grants control', !!(await until(async () => (await ctl(A.page))?.you === 'controller')));
 
   // Someone else controls: the key does not take over, the sharer is asked.
   await clickControl(A.page);
@@ -120,7 +113,7 @@ async function main() {
   await until(async () => (await ctl(B.page))?.you === 'controller');
   await clickControl(A.page);
   check('valid key while B controls → pending', (await until(async () => (await ctl(A.page))?.you === 'pending')) === true);
-  check('…and the sharer is asked', (await until(() => requests() === r0 + 1)) === true);
+  check('…and the sharer is asked', (await until(() => requests() === r0 + 2)) === true);
   check('B keeps control meanwhile', (await ctl(B.page))?.you === 'controller');
   await clickControl(A.page); // withdraw
   await until(async () => (await ctl(A.page))?.you === 'none');
@@ -134,7 +127,7 @@ async function main() {
   check('old key → badKey notice', !!(await until(async () => (await toast(A.page)).includes('no longer valid'))));
   check('old key forgotten', (await until(async () => (await storedKey(A.page)) === null)) === true);
   check('no control from the old key', (await ctl(A.page))?.you === 'none');
-  check('…and no request queued', requests() === r0 + 1);
+  check('…and no request queued', requests() === r0 + 2);
 
   // Scanned link (camera): key imported, fragment removed.
   command(`key ${KEY}`);
@@ -142,7 +135,7 @@ async function main() {
   check('scanned link: key stored', (await storedKey(C.page)) === KEY);
   check('scanned link: key removed from the address', !C.page.url().includes('ck='), C.page.url());
   await clickControl(C.page);
-  check('scanned link: control at once', (await until(async () => (await ctl(C.page))?.you === 'controller')) === true);
+  check('scanned invitation waits', (await until(async () => (await ctl(C.page))?.you === 'pending')) === true);
 
   // Picture without a QR code.
   await A.page.mouse.move(480, 300);

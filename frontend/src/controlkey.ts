@@ -1,5 +1,4 @@
-// The sharer's control key: a viewer presenting it gets remote control without approval while
-// nobody else controls. The sharer hands it out as a QR image whose text is the viewer link with
+// A viewer invitation never grants remote control on its own. The sharer hands it out as a QR image whose text is the viewer link with
 // the key in the fragment (`http://host:port/#ck=<64 hex>`), so the same image works picked from a
 // photo album (decoded here) and scanned with a phone camera (opens the page, see takeKeyFromHash).
 

@@ -798,12 +798,11 @@ impl AppView {
 
     fn render_control_key(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let mut col = v_flex().gap_2().child(div().font_weight(FontWeight::SEMIBOLD).child("Long-term control"));
+        let mut col = v_flex().gap_2().child(div().font_weight(FontWeight::SEMIBOLD).child("Viewer invitation"));
         if self.prefs.control_key.is_none() {
             return col
                 .child(div().text_sm().text_color(theme.muted_foreground).child(
-                    "Create a control key and hand its QR image to trusted viewers: they get remote control \
-                     without asking you each time.",
+                    "Share an invitation QR with a viewer. You still approve each control request here.",
                 ))
                 .child(
                     h_flex().child(
