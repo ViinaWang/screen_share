@@ -1,3 +1,4 @@
+import { mountExchange } from './exchange-ui';
 import { RemoteControl } from './control';
 import type { LatencySummary } from './latency';
 import { GlassToGlass } from './measure';
@@ -72,6 +73,7 @@ function describe(phase: Phase, share?: ShareState): { title: string; detail?: s
 let retryCountdown: number | undefined;
 
 function renderPhase(phase: Phase, info: { share?: ShareState; error?: UiError; retryInMs?: number }): void {
+  const viewerId=session.viewerId; $('viewer-id').textContent=viewerId?'ID: '+viewerId:'';
   statusPill.dataset.phase = phase;
   statusText.textContent = PHASE_TEXT[phase];
   titleEl.textContent = info.share?.title ?? '';
@@ -101,7 +103,16 @@ function renderPhase(phase: Phase, info: { share?: ShareState; error?: UiError; 
   }
 }
 
+const exchangeDialog=$<HTMLDialogElement>('exchange-dialog'), exchangeButton=$<HTMLButtonElement>('btn-exchange');
+let disposeExchange:(()=>void)|undefined;
+exchangeButton.onclick=()=>exchangeDialog.showModal();
+$<HTMLButtonElement>('close-exchange').onclick=()=>exchangeDialog.close();
 const session = new ViewerSession({
+  exchange(channel){
+    disposeExchange?.();disposeExchange=undefined;exchangeButton.hidden=!channel;
+    if(!channel){if(exchangeDialog.open)exchangeDialog.close();return;}
+    disposeExchange=mountExchange($('exchange-mount'),channel,'host');
+  },
   phase: renderPhase,
   videoStream(stream) {
     video.srcObject = stream;

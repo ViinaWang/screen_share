@@ -153,7 +153,7 @@ pub enum PublisherToServer {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ServerToPublisher {
-    Welcome { protocol: u32, max_viewers: usize },
+    Welcome { protocol: u32, max_viewers: usize, #[serde(default)] ice_servers: Vec<IceServer> },
     /// A viewer joined or asked for a fresh session; the publisher must (re)create its peer.
     ViewerWantsOffer { viewer_id: ViewerId },
     ViewerLeft { viewer_id: ViewerId },

@@ -742,7 +742,7 @@ export class RemoteControl {
 
   private bindKeyboard(): void {
     const forward = (e: KeyboardEvent, down: boolean) => {
-      if (!this.active || !e.code || !this.nameForm.hidden || e.target === this.sink || this.layout.open || e.isComposing || e.keyCode === 229) return;
+      if (!this.active || !e.code || !this.nameForm.hidden || e.target === this.sink || !!document.querySelector('dialog[open]') || this.layout.open || e.isComposing || e.keyCode === 229) return;
       if (e.target instanceof Element && e.target.closest('input, textarea, select, button, [contenteditable=true], dialog')) return;
       e.preventDefault();
       e.stopPropagation();

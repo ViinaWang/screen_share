@@ -185,6 +185,7 @@ impl Hub {
         let _ = tx.send(ServerToPublisher::Welcome {
             protocol: PROTOCOL_VERSION,
             max_viewers: self.cfg.max_viewers,
+            ice_servers: self.cfg.ice_servers.clone(),
         });
         // Existing viewers are announced so the publisher can offer to them.
         for vid in st.viewers.keys() {

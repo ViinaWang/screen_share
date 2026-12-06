@@ -25,6 +25,7 @@ export interface SessionEvents {
   videoStream(stream: MediaStream): void;
   audioStream(stream: MediaStream): void;
   meta(msg: MetaMessage): void;
+  exchange?(channel:RTCDataChannel|null):void;
   /** The `meta` data channel opened (true) or went away with its peer connection (false). */
   metaChannel(open: boolean): void;
 }
@@ -177,6 +178,7 @@ export class ViewerSession {
   private async onOffer(sdp: string): Promise<void> {
     this.closePc();
     this.framesSinceOffer = 0;
+    this.lastFrameAt=performance.now();
     this.lastDecoded = 0;
     this.latency.reset();
     this.stats.reset();
@@ -202,6 +204,11 @@ export class ViewerSession {
       else this.ev.audioStream(stream);
     };
     pc.ondatachannel = (e) => {
+      if (pc !== this.pc) { e.channel.close(); return; }
+      if (e.channel.label === 'exchange-v1') {
+        const ch=e.channel;ch.onopen=()=>{if(this.pc===pc)this.ev.exchange?.(ch);};
+        if(ch.readyState==='open')this.ev.exchange?.(ch);return;
+      }
       if (e.channel.label !== META_CHANNEL_LABEL) return;
       this.meta = e.channel;
       e.channel.onmessage = (m) => {
@@ -235,10 +242,13 @@ export class ViewerSession {
 
     try {
       await pc.setRemoteDescription({ type: 'offer', sdp });
+      if(this.pc!==pc)return;
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
+      if(this.pc!==pc)return;
       this.sig.send({ type: 'answer', sdp: pc.localDescription!.sdp });
     } catch (err) {
+      if(this.pc!==pc)return;
       this.setPhase('error', {
         error: {
           title: 'Could not accept the stream',
@@ -319,6 +329,7 @@ export class ViewerSession {
       this.onFrameProgress();
       return;
     }
+    if(this.phase==='negotiating' && pc.connectionState==='connected' && this.share?.state==='live' && performance.now()-this.lastFrameAt>STALL_TIMEOUT_MS*2){this.mediaFailed('No decodable first frame');return;}
     if (this.phase !== 'live' || this.share?.state !== 'live') return;
     if (performance.now() - this.lastFrameAt > STALL_TIMEOUT_MS) {
       this.mediaFailed('Video stalled');
@@ -345,6 +356,9 @@ export class ViewerSession {
     clearTimeout(this.disconnectTimer);
     clearInterval(this.pingTimer);
     if (this.pc) {
+      this.ev.exchange?.(null);
+      this.pc.ondatachannel=null;
+      this.pc.onicecandidate=null;
       this.pc.ontrack = null;
       this.pc.onconnectionstatechange = null;
       this.pc.close();

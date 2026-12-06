@@ -313,3 +313,7 @@ scripts/             build.ps1, firewall.ps1, make-icons.mjs (regenerates the .i
   *Always system* instead.
 * If a viewer runs on the sharing machine itself with system audio enabled, you get echo. Mute that
   viewer tab or use per-app audio.
+
+## Portable Wayland publisher and exchange
+
+Open `/host.html` on the serving origin to start a consented browser share. See [platform requirements, capabilities and limitations](docs/portable-host.md).

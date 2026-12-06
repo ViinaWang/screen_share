@@ -38,6 +38,23 @@ jobs:
           name: viewer
           path: frontend/dist
       - run: cargo test --locked -p ss-protocol -p ss-signal
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: frontend/package.json
+      - run: pnpm -C frontend install --frozen-lockfile
+      - run: cargo build --locked -p ss-signal
+      - name: Browser peer-to-peer admission, media and exchange
+        shell: bash
+        run: |
+          SS_PUBLISHER_TOKEN=ci-only-disposable target/debug/screen-share-signal --listen 127.0.0.1:17800 > "$RUNNER_TEMP/screen-share-ci.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for _ in {1..30}; do curl -fsS http://127.0.0.1:17800/api/info >/dev/null && break; sleep 1; done
+          node frontend/e2e/portable.mjs
+
   windows:
     runs-on: windows-2025
     needs: viewer

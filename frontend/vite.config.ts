@@ -11,6 +11,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         index: fileURLToPath(new URL('index.html', import.meta.url)),
+        host: fileURLToPath(new URL('host.html', import.meta.url)),
         clock: fileURLToPath(new URL('clock.html', import.meta.url)),
       },
     },

@@ -642,3 +642,5 @@ button.primary,
 dialog { color: var(--text,#f1f5f9); background: #182332; border: 1px solid #526479; border-radius: 14px; padding: 1.2rem; width: min(28rem,92vw); max-height: 85dvh; overflow:auto; }
 dialog::backdrop {background: #0009;} dialog h2 {margin-top: 0} dialog label {display:block; margin:.65rem 0} dialog button {padding:.5rem .75rem;margin:.15rem} dialog input {max-width:100%}
 #shortcut-list > div {display:flex;justify-content:space-between} #shortcut-error {color:#ffc7a1}
+
+#exchange-mount textarea,#exchange-mount input,#exchange-mount progress {display:block;width:100%;margin:.6rem 0} #exchange-mount a {color:#9ef1e4} #viewer-id:empty {display:none}

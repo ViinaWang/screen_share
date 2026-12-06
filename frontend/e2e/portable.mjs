@@ -1,0 +1,25 @@
+// Hosted CI: real browser peer connections/data channels, synthetic consented canvas track, no desktop input.
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright-core';
+const base='http://127.0.0.1:17800';
+const browser=await chromium.launch({channel:'chrome',headless:true,args:['--autoplay-policy=no-user-gesture-required']});
+try {
+ const host=await browser.newPage(),view=await browser.newPage();
+ await host.addInitScript(()=>{navigator.mediaDevices.getDisplayMedia=async()=>{const canvas=document.createElement('canvas');canvas.width=320;canvas.height=180;
+   const c=canvas.getContext('2d');let n=0;const draw=()=>{c.fillStyle=n++%2?'#ffc857':'#d27d89';c.fillRect(0,0,320,180);};draw();
+   const interval=setInterval(draw,50);const s=canvas.captureStream(20);window.__fixture={s,interval};return s;};});
+ await host.goto(base+'/host.html');await host.locator('#token').fill('ci-only-disposable');await host.locator('#start').click();
+ await view.goto(base);const peer=host.locator('article').first();await peer.waitFor();assert.equal(await view.locator('video').evaluate(v=>v.srcObject),null);
+ await peer.getByRole('button',{name:'Allow viewing'}).click();
+ await view.waitForFunction(()=>document.querySelector('video').videoWidth>0);
+ assert.equal(await view.locator('#btn-control').isVisible(),false);assert.equal(await view.locator('#btn-exchange').isVisible(),false);
+ await peer.getByRole('button',{name:'Enable file/text exchange'}).click();await view.locator('#btn-exchange').click();const vr=view.locator('#exchange-mount');
+ await peer.locator('textarea').fill('hello, 你好');await peer.getByRole('button',{name:'Offer text'}).click();
+ await vr.getByRole('button',{name:'Accept offer'}).waitFor();assert.equal(await vr.locator('textarea').inputValue(),'');await vr.getByRole('button',{name:'Accept offer'}).click();
+ await view.waitForFunction(()=>document.querySelector('#exchange-mount textarea').value==='hello, 你好');
+ await vr.locator('input[type=file]').setInputFiles({name:'fixture.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(50000,23)});await vr.getByRole('button',{name:'Offer file'}).click();
+ await peer.getByRole('button',{name:'Accept offer'}).click();const save=peer.getByRole('link',{name:'Save fixture.bin'});await save.waitFor();
+ assert.equal(await save.evaluate(async a=>{const u=new Uint8Array(await (await fetch(a.href)).arrayBuffer());return u.length===50000&&u.every(b=>b===23);}),true);
+ await host.locator('#stop').click();await view.waitForFunction(()=>window.__viewer.currentPhase==='idle'||window.__viewer.currentPhase==='offline');
+ assert.equal(await host.evaluate(()=>window.__fixture.s.getTracks().every(t=>t.readyState==='ended')),true);console.log('PASS: explicit admission, media, separate exchange consent, text + multi-chunk file, stop.');
+} finally {await browser.close();}
