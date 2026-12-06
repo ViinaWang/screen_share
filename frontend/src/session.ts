@@ -70,6 +70,7 @@ export class ViewerSession {
   private disconnectTimer?: number;
   private pingTimer?: number;
   private iceFailures = 0;
+  private baselineOnly=false;
   viewerId?: string;
 
   constructor(
@@ -97,6 +98,7 @@ export class ViewerSession {
   /** Manual retry button. */
   retry(): void {
     this.iceFailures = 0;
+    this.baselineOnly=false;
     if (!this.sig.send({ type: 'requestOffer' })) this.sig.reconnectNow();
   }
 
@@ -243,6 +245,12 @@ export class ViewerSession {
     try {
       await pc.setRemoteDescription({ type: 'offer', sdp });
       if(this.pc!==pc)return;
+      if(this.baselineOnly){
+        const caps=RTCRtpReceiver.getCapabilities?.('video')?.codecs.filter(c=>c.mimeType.toLowerCase()!=='video/h265');
+        if(caps?.length) for(const tr of pc.getTransceivers()) if(tr.receiver.track.kind==='video') {
+          try { tr.setCodecPreferences?.(caps); } catch { /* older browsers already lack HEVC */ }
+        }
+      }
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       if(this.pc!==pc)return;
@@ -288,6 +296,7 @@ export class ViewerSession {
   }
 
   private mediaFailed(reason: string): void {
+    this.baselineOnly=true;
     this.closePc();
     this.iceFailures++;
     const retryInMs = Math.min(8000, 500 * 2 ** Math.min(this.iceFailures - 1, 4));

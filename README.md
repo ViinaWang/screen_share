@@ -317,3 +317,5 @@ scripts/             build.ps1, firewall.ps1, make-icons.mjs (regenerates the .i
 ## Portable Wayland publisher and exchange
 
 Open `/host.html` on the serving origin to start a consented browser share. See [platform requirements, capabilities and limitations](docs/portable-host.md).
+
+Native Windows builds also negotiate [optional hardware HEVC with shared-stream H.264 fallback](docs/windows-codecs.md).

@@ -133,6 +133,7 @@ impl VideoEncoder for SoftwareEncoder {
             return Ok(vec![]);
         }
         Ok(vec![EncodedVideo {
+            hevc: false,
             data: self.out.as_slice().into(),
             keyframe: matches!(ft, FrameType::IDR),
             time,

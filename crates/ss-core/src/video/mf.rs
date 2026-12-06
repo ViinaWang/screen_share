@@ -27,6 +27,7 @@ use crate::capture::D3D;
 use crate::clock::{FrameTime, unix_us};
 
 pub struct MfEncoder {
+    hevc: bool,
     name: String,
     transform: IMFTransform,
     codec: Option<ICodecAPI>,
@@ -66,9 +67,9 @@ struct Mft {
     luid: Option<LUID>,
 }
 
-fn enum_hw_encoders() -> Result<Vec<Mft>> {
+fn enum_hw_encoders(hevc: bool) -> Result<Vec<Mft>> {
     let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
-    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: if hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 } };
     let mut ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
     unsafe {
@@ -119,15 +120,19 @@ fn friendly_name(a: &IMFActivate) -> String {
 static MF_STARTED: std::sync::Once = std::sync::Once::new();
 
 impl MfEncoder {
-    pub fn new(d3d: &D3D, settings: EncoderSettings) -> Result<Self> {
+    pub fn hevc_registered() -> bool {
+        cfg!(feature = "native-hevc") && enum_hw_encoders(true).is_ok_and(|m| !m.is_empty())
+    }
+    pub fn new(d3d: &D3D, settings: EncoderSettings) -> Result<Self> { Self::for_codec(d3d,settings,false) }
+    pub fn for_codec(d3d: &D3D, settings: EncoderSettings, hevc: bool) -> Result<Self> {
         MF_STARTED.call_once(|| unsafe {
             if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_LITE) {
                 warn!("MFStartup failed: {e}");
             }
         });
-        let mfts = enum_hw_encoders()?;
+        let mfts = enum_hw_encoders(hevc)?;
         if mfts.is_empty() {
-            bail!("no hardware H.264 encoder MFT found");
+            bail!("no hardware encoder MFT for the requested codec");
         }
         // Prefer the encoder that lives on the same adapter as our D3D device (zero-copy).
         let same_adapter = |m: &Mft| {
@@ -138,7 +143,7 @@ impl MfEncoder {
 
         let mut last_err = anyhow!("no encoder tried");
         for m in ordered {
-            match Self::open(d3d, m, settings.clone()) {
+            match Self::open(d3d, m, settings.clone(), hevc) {
                 Ok(e) => return Ok(e),
                 Err(e) => {
                     warn!("{} failed to initialise: {e:#}", m.name);
@@ -149,7 +154,7 @@ impl MfEncoder {
         Err(last_err)
     }
 
-    fn open(d3d: &D3D, mft: &Mft, settings: EncoderSettings) -> Result<Self> {
+    fn open(d3d: &D3D, mft: &Mft, settings: EncoderSettings, hevc: bool) -> Result<Self> {
         let (w, h, fps) = (settings.width, settings.height, settings.fps.max(1));
         unsafe {
             let transform: IMFTransform = mft.activate.ActivateObject().context("ActivateObject")?;
@@ -186,16 +191,16 @@ impl MfEncoder {
             }
 
             // Output type first (encoders require it before the input type).
-            let set_output = |profile: eAVEncH264VProfile| -> Result<IMFMediaType> {
+            let set_output = |profile: u32| -> Result<IMFMediaType> {
                 let t = MFCreateMediaType()?;
                 t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+                t.SetGUID(&MF_MT_SUBTYPE, if hevc { &MFVideoFormat_HEVC } else { &MFVideoFormat_H264 })?;
                 t.SetUINT32(&MF_MT_AVG_BITRATE, settings.bitrate_bps)?;
                 t.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h))?;
                 t.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
                 t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
                 t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-                t.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)?;
+                t.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
                 t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
                 t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
                 t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
@@ -203,14 +208,18 @@ impl MfEncoder {
                 transform.SetOutputType(0, &t, 0)?;
                 Ok(t)
             };
-            let profile_name = match set_output(eAVEncH264VProfile_ConstrainedBase) {
-                Ok(_) => "CB",
+            let profile_name = if hevc {
+                // HEVC Main (8-bit NV12). A Main10-only transform must not be misadvertised as Main.
+                set_output(1).context("SetOutputType (HEVC Main)")?;
+                "H.265 Main"
+            } else { match set_output(eAVEncH264VProfile_ConstrainedBase.0 as u32) {
+                Ok(_) => "H.264 CB",
                 Err(e) => {
                     debug!("constrained baseline rejected ({e}), trying baseline");
-                    set_output(eAVEncH264VProfile_Base).context("SetOutputType (baseline)")?;
-                    "Base"
+                    set_output(eAVEncH264VProfile_Base.0 as u32).context("SetOutputType (baseline)")?;
+                    "H.264 Base"
                 }
-            };
+            }};
 
             // Input type: pick the NV12 entry from the encoder's list and complete it.
             let mut input_set = false;
@@ -249,9 +258,10 @@ impl MfEncoder {
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
 
             let events = if is_async { Some(transform.cast::<IMFMediaEventGenerator>()?) } else { None };
-            let name = format!("{} (H.264 {profile_name}, Media Foundation)", mft.name);
+            let name = format!("{} ({profile_name}, Media Foundation)", mft.name);
             info!(encoder = %name, w, h, fps, kbps = settings.bitrate_bps / 1000, is_async, "hardware encoder ready");
             Ok(Self {
+                hevc,
                 name,
                 transform,
                 codec,
@@ -329,17 +339,21 @@ impl MfEncoder {
                 mb.Lock(&mut ptr, None, Some(&mut len))?;
                 let bytes = std::slice::from_raw_parts(ptr, len as usize);
                 let mut data = Vec::with_capacity(len as usize + 64);
-                let has_sps = keyframe && annexb_nal_types(bytes).any(|t| t == 7);
-                if keyframe && !has_sps {
-                    if let Some(sh) = &self.sequence_header {
+                let keyframe = if self.hevc { super::hevc_random_access(bytes) } else { keyframe || super::annexb_has_idr(bytes) };
+                let has_sets = if self.hevc { super::hevc_parameter_sets(bytes) } else { annexb_nal_types(bytes).any(|t| t==7) };
+                if keyframe && !has_sets {
+                    if let Some(sh) = self.sequence_header.as_ref().filter(|s| !self.hevc || super::hevc_parameter_sets(s)) {
                         data.extend_from_slice(sh);
                     } else if !self.warned_missing_sps {
                         self.warned_missing_sps = true;
-                        warn!("IDR without SPS/PPS and no sequence header available");
+                        warn!("Random access frame without Annex-B parameter sets");
                     }
                 }
                 data.extend_from_slice(bytes);
                 mb.Unlock()?;
+                if self.hevc && (super::hevc_nal_types(&data).next().is_none() || (keyframe && !super::hevc_parameter_sets(&data))) {
+                    bail!("HEVC driver did not produce independently decodable Annex-B output");
+                }
 
                 // Match the output to its input timestamp (1:1 in low-latency mode).
                 let mut time = None;
@@ -355,6 +369,7 @@ impl MfEncoder {
                 }
                 let time = time.unwrap_or_else(FrameTime::now);
                 outputs.push(EncodedVideo {
+                    hevc: self.hevc,
                     data: data.into(),
                     keyframe,
                     time,
@@ -384,8 +399,8 @@ impl VideoEncoder for MfEncoder {
             self.poll_events(&mut outputs)?;
             while self.need_input == 0 {
                 if start.elapsed() > Duration::from_millis(200) {
-                    warn!("hardware encoder not requesting input; dropping frame");
-                    return Ok(outputs);
+                    if !outputs.is_empty() { return Ok(outputs); }
+                    bail!("hardware encoder stopped requesting input");
                 }
                 spin_wait(start);
                 self.poll_events(&mut outputs)?;

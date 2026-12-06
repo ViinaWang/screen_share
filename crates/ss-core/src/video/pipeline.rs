@@ -43,6 +43,8 @@ pub struct VideoConfig {
 
 #[derive(Default)]
 struct Shared {
+    hevc_available: AtomicBool,
+    want_hevc: AtomicBool,
     stop: AtomicBool,
     keyframe: AtomicBool,
     bitrate: AtomicU32,
@@ -60,6 +62,10 @@ impl std::fmt::Debug for VideoControl {
 }
 
 impl VideoControl {
+    pub fn hevc_available(&self) -> bool { self.0.hevc_available.load(Ordering::Acquire) }
+    pub fn prefer_hevc(&self,want:bool) {
+        if self.0.want_hevc.load(Ordering::Relaxed)!=want { self.0.want_hevc.store(want,Ordering::Release); self.request_keyframe(); }
+    }
     pub fn request_keyframe(&self) {
         self.0.keyframe.store(true, Ordering::SeqCst);
         self.wake();
@@ -151,7 +157,11 @@ fn run(d3d: &D3D, cfg: &VideoConfig, shared: &Shared, tx: &UnboundedSender<Media
     let mut conv = Converter::new(d3d, iw.max(2), ih.max(2), ow, oh)?;
     let mut bitrate = shared.bitrate.load(Ordering::SeqCst);
     let settings = |w, h, bitrate| EncoderSettings { width: w, height: h, fps: cfg.fps, bitrate_bps: bitrate };
-    let mut enc = create_encoder(cfg.encoder, d3d, settings(ow, oh, bitrate))?;
+    let mut baseline_kind=cfg.encoder;
+    let mut enc = create_encoder(baseline_kind, d3d, settings(ow, oh, bitrate))?;
+    shared.hevc_available.store(cfg.encoder != EncoderKind::Software && super::mf::MfEncoder::hevc_registered(),Ordering::Release);
+    let mut hevc = false;
+    let mut awaiting_irap: Option<Instant> = None;
     info!(encoder = %enc.name(), ow, oh, "video pipeline started");
     let _ = tx.send(MediaMsg::VideoState(SourceState::Started { encoder: enc.name(), width: ow, height: oh, fps: cfg.fps }));
 
@@ -226,7 +236,8 @@ fn run(d3d: &D3D, cfg: &VideoConfig, shared: &Shared, tx: &UnboundedSender<Media
                 pending_resize = None;
                 let (iw, ih) = conv.input_size();
                 conv = Converter::new(d3d, iw, ih, w, h)?;
-                enc = create_encoder(cfg.encoder, d3d, settings(w, h, bitrate))?;
+                enc = create_encoder(baseline_kind, d3d, settings(w, h, bitrate))?;
+                hevc=false; awaiting_irap=None;
                 (ow, oh) = (w, h);
                 dirty = true;
                 shared.keyframe.store(true, Ordering::SeqCst);
@@ -235,6 +246,20 @@ fn run(d3d: &D3D, cfg: &VideoConfig, shared: &Shared, tx: &UnboundedSender<Media
                 let _ = tx.send(MediaMsg::VideoState(SourceState::Resized { width: w, height: h }));
             }
 
+        let desired_hevc=cfg!(feature="native-hevc") && shared.hevc_available.load(Ordering::Acquire) && shared.want_hevc.load(Ordering::Acquire);
+        if desired_hevc != hevc {
+            if desired_hevc {
+                match super::mf::MfEncoder::for_codec(d3d,settings(ow,oh,bitrate),true) {
+                    Ok(e)=>{enc=Box::new(e);hevc=true;awaiting_irap=Some(Instant::now());}
+                    Err(e)=>{warn!("HEVC unavailable, retaining H.264: {e:#}");shared.hevc_available.store(false,Ordering::Release);}
+                }
+            } else {
+                enc=create_encoder(baseline_kind,d3d,settings(ow,oh,bitrate))?;
+                hevc=false;awaiting_irap=None;
+            }
+            let _=tx.send(MediaMsg::VideoState(SourceState::Started {encoder:enc.name(),width:ow,height:oh,fps:cfg.fps}));
+            dirty=have_input;last_idr=None;shared.keyframe.store(true,Ordering::Release);
+        }
         let new_bitrate = shared.bitrate.load(Ordering::SeqCst);
         if new_bitrate != bitrate {
             bitrate = new_bitrate;
@@ -270,7 +295,27 @@ fn run(d3d: &D3D, cfg: &VideoConfig, shared: &Shared, tx: &UnboundedSender<Media
             shared.keyframe.store(false, Ordering::SeqCst);
         }
         let nv12 = conv.convert()?;
-        for out in enc.encode(&nv12, time, want_idr)? {
+        let result=enc.encode(&nv12,time,want_idr || awaiting_irap.is_some());
+        if hevc && (result.is_err() || awaiting_irap.is_some_and(|t| t.elapsed()>Duration::from_secs(2))) {
+            warn!("HEVC driver failed or provided no random-access frame; falling back to H.264");
+            shared.hevc_available.store(false,Ordering::Release);
+            shared.keyframe.store(true,Ordering::Release);
+            continue;
+        }
+        if !hevc && result.is_err() && baseline_kind==EncoderKind::Auto {
+            // A registered hardware MFT may fail after initialization (driver reset / stream change).
+            // In Auto mode recover once on OpenH264 instead of ending the share or looping devices.
+            baseline_kind=EncoderKind::Software;
+            shared.hevc_available.store(false,Ordering::Release);
+            enc=create_encoder(baseline_kind,d3d,settings(ow,oh,bitrate))?;
+            let _=tx.send(MediaMsg::VideoState(SourceState::Started {encoder:enc.name(),width:ow,height:oh,fps:cfg.fps}));
+            shared.keyframe.store(true,Ordering::Release);last_idr=None;continue;
+        }
+        for out in result? {
+            if hevc && awaiting_irap.is_some() {
+                if !out.keyframe { continue; }
+                awaiting_irap=None;
+            }
             if out.keyframe {
                 last_idr = Some(now);
             }

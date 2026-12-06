@@ -113,6 +113,9 @@ struct Peer {
     video_mid: Mid,
     audio_mid: Option<Mid>,
     video_pt: Option<Pt>,
+    hevc_pt: Option<Pt>,
+    offered_hevc: bool,
+    last_hevc: Option<bool>,
     audio_pt: Option<Pt>,
     meta: Option<ChannelId>,
     connected: bool,
@@ -272,9 +275,19 @@ fn disable_udp_connreset(sock: &socket2::Socket) {
     }
 }
 
-fn new_rtc(playout: bool) -> Rtc {
+fn shared_hevc_policy(available: bool, peers: impl IntoIterator<Item=(bool,bool)>) -> bool {
+    if !available { return false; }
+    let mut peers=peers.into_iter().peekable();
+    peers.peek().is_some() && peers.all(|(baseline,hevc)|baseline && hevc)
+}
+
+fn new_rtc(playout: bool, hevc: bool) -> Rtc {
     let mut cfg = RtcConfig::new().clear_codecs().enable_opus(true, false).set_stats_interval(Some(Duration::from_secs(1)));
     cfg.codec_config().add_h264(PT_H264.into(), Some(PT_H264_RTX.into()), true, H264_PROFILE_LEVEL_ID);
+    if hevc {
+        // Explicit unused dynamic PTs; preserve the H.264+RTX pair and Opus.
+        cfg.codec_config().add_h265(114.into(), Some(115.into()), 1, 0, 153);
+    }
     if playout {
         cfg = cfg.set_extension(EXT_ID_PLAYOUT_DELAY, Extension::PlayoutDelay);
     }
@@ -290,8 +303,8 @@ struct Offer {
 }
 
 /// Creates a sendonly offer: H.264 video (+ Opus audio) on separate streams and the `meta` channel.
-fn build_offer(local: &[SocketAddr], playout: bool, has_audio: bool) -> Option<Offer> {
-    let mut rtc = new_rtc(playout);
+fn build_offer(local: &[SocketAddr], playout: bool, has_audio: bool, hevc: bool) -> Option<Offer> {
+    let mut rtc = new_rtc(playout, hevc);
     for addr in local {
         match Candidate::host(*addr, "udp") {
             Ok(c) => {
@@ -335,11 +348,10 @@ impl Engine {
         loop {
             let next = self.drive();
             tokio::select! {
-                biased;
                 Some(pkt) = udp_rx.recv() => {
                     self.handle_udp(pkt);
                     // Drain whatever else is queued before polling outputs.
-                    while let Ok(pkt) = udp_rx.try_recv() { self.handle_udp(pkt); }
+                    for _ in 0..63 { let Ok(pkt)=udp_rx.try_recv() else { break }; self.handle_udp(pkt); }
                 }
                 Some(m) = media_rx.recv() => self.handle_media(m),
                 cmd = cmd_rx.recv() => match cmd {
@@ -454,9 +466,15 @@ impl Engine {
         let Some(share) = &mut self.share else { return };
         match s {
             SourceState::Started { encoder, fps, .. } => {
+                let first_probe = share.encoder.is_empty() && share.video.hevc_available();
                 share.encoder = encoder;
                 share.fps = fps;
                 self.send_info_all();
+                if first_probe {
+                    // A viewer can arrive while capture is still probing its hardware MFTs.
+                    let early: Vec<_>=self.peers.iter().filter(|p| !p.offered_hevc).map(|p|p.viewer_id.clone()).collect();
+                    for id in early { self.offer_to(&id); }
+                }
             }
             SourceState::Paused { reason } => {
                 share.paused = Some(reason);
@@ -530,6 +548,9 @@ impl Engine {
                         p.video_pt = p.rtc.writer(p.video_mid).and_then(|w| {
                             w.payload_params().find(|pp| pp.spec().codec == Codec::H264).map(|pp| pp.pt())
                         });
+                        p.hevc_pt = p.rtc.writer(p.video_mid).and_then(|w| {
+                            w.payload_params().find(|pp| pp.spec().codec == Codec::H265).map(|pp| pp.pt())
+                        });
                         p.audio_pt = p.audio_mid.and_then(|m| p.rtc.writer(m)).and_then(|w| {
                             w.payload_params().find(|pp| pp.spec().codec == Codec::Opus).map(|pp| pp.pt())
                         });
@@ -579,8 +600,9 @@ impl Engine {
     fn offer_to(&mut self, viewer_id: &ViewerId) {
         self.peers.retain(|p| &p.viewer_id != viewer_id);
         let has_audio = self.share.as_ref().is_some_and(|s| s.has_audio);
+        let hevc=self.share.as_ref().is_some_and(|s| s.video.hevc_available());
         let Some(Offer { rtc, sdp, pending, video_mid, audio_mid }) =
-            build_offer(&self.local_candidates, self.cfg.playout_delay_ms.is_some(), has_audio)
+            build_offer(&self.local_candidates, self.cfg.playout_delay_ms.is_some(), has_audio, hevc)
         else {
             warn!("could not build SDP offer");
             return;
@@ -592,6 +614,9 @@ impl Engine {
             video_mid,
             audio_mid,
             video_pt: None,
+            hevc_pt: None,
+            offered_hevc: hevc,
+            last_hevc: None,
             audio_pt: None,
             meta: None,
             connected: false,
@@ -638,7 +663,8 @@ impl Engine {
             if !p.connected {
                 continue;
             }
-            let Some(pt) = p.video_pt else { continue };
+            let Some(pt) = (if v.hevc { p.hevc_pt } else { p.video_pt }) else { continue };
+            if p.last_hevc != Some(v.hevc) { p.wait_keyframe=true; p.last_hevc=Some(v.hevc); }
             if p.wait_keyframe && !v.keyframe {
                 continue;
             }
@@ -693,6 +719,9 @@ impl Engine {
 
     /// Polls every peer until it only has a timeout left; returns the earliest timeout.
     fn drive(&mut self) -> Instant {
+        if let Some(share)=&self.share {
+            share.video.prefer_hevc(shared_hevc_policy(share.video.hevc_available(),self.peers.iter().map(|p|(p.video_pt.is_some(),p.hevc_pt.is_some()))));
+        }
         let mut next = Instant::now() + Duration::from_millis(100);
         let mut want_keyframe = false;
         let mut changed = false;
@@ -1104,7 +1133,7 @@ mod tests {
     fn offer(has_audio: bool) -> String {
         crate::init_crypto_once();
         let local = ["192.168.1.10:7800".parse().unwrap()];
-        build_offer(&local, true, has_audio).expect("offer").sdp
+        build_offer(&local, true, has_audio, false).expect("offer").sdp
     }
 
     #[test]
@@ -1131,6 +1160,19 @@ mod tests {
         // Data channel for latency metadata.
         assert!(sdp.contains("m=application"), "{sdp}");
         assert!(!sdp.contains("m=audio"), "{sdp}");
+    }
+
+    #[test]
+    fn mixed_or_pending_viewers_use_one_baseline_stream() {
+        assert!(!shared_hevc_policy(true,[]));assert!(!shared_hevc_policy(false,[(true,true)]));
+        assert!(shared_hevc_policy(true,[(true,true);2]));assert!(!shared_hevc_policy(true,[(true,true),(true,false)]));
+        assert!(!shared_hevc_policy(true,[(true,true),(false,false)]));
+    }
+    #[test]
+    fn hevc_offer_keeps_baseline_pt_and_feedback() {
+        crate::init_crypto_once();
+        let sdp=build_offer(&["127.0.0.1:7800".parse().unwrap()],true,false,true).unwrap().sdp.to_uppercase();
+        assert!(sdp.contains("H265/90000"));assert!(sdp.contains("H264/90000"));assert!(sdp.contains("APT=114"));
     }
 
     #[test]

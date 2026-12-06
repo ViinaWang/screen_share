@@ -17,6 +17,7 @@ use crate::clock::FrameTime;
 #[derive(Debug, Clone)]
 pub struct EncodedVideo {
     pub data: Arc<[u8]>,
+    pub hevc: bool,
     pub keyframe: bool,
     pub time: FrameTime,
     pub encoded_us: u64,
@@ -81,5 +82,27 @@ mod tests {
         assert_eq!(annexb_nal_types(&d).collect::<Vec<_>>(), vec![7, 8, 5]);
         assert!(annexb_has_idr(&d));
         assert!(!annexb_has_idr(&[0, 0, 1, 0x41, 1]));
+    }
+}
+
+pub fn hevc_nal_types(data: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    data.windows(5).filter(|w| w[0..3] == [0,0,1] && w[3] & 0x80 == 0 && w[4] & 7 != 0)
+        .map(|w| (w[3] >> 1) & 0x3f)
+}
+pub fn hevc_random_access(data: &[u8]) -> bool {
+    hevc_nal_types(data).any(|n| (16..=21).contains(&n))
+}
+pub fn hevc_parameter_sets(data: &[u8]) -> bool {
+    let mask = hevc_nal_types(data).fold(0u8,|mask,n| match n {32..=34=>mask | (1 << (n-32)),_=>mask});
+    mask == 7
+}
+#[cfg(test)]
+mod hevc_tests {
+    use super::*;
+    #[test] fn annex_b_requires_vps_sps_pps_and_actual_irap() {
+        let p=[0,0,1,64,1, 0,0,0,1,66,1, 0,0,1,68,1];
+        assert!(hevc_parameter_sets(&p));assert!(!hevc_random_access(&p));
+        assert!(!hevc_parameter_sets(&p[5..]));assert!(hevc_random_access(&[0,0,1,38,1,0]));
+        assert!(!hevc_random_access(&[0,0,1,38,0]));assert!(!hevc_random_access(&[0,0,1,38]));
     }
 }

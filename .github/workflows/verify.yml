@@ -85,6 +85,16 @@ jobs:
           path: frontend/dist
       - run: cargo test --locked --workspace
       - run: cargo build --locked --release -p ss-app -p ss-signal
+      - name: Measure cost of runtime HEVC support (same profile/lockfile)
+        shell: pwsh
+        run: |
+          $full=(Get-Item target/release/screen-share.exe).Length
+          Copy-Item target/release/screen-share.exe "$env:RUNNER_TEMP/screen-share-full.exe"
+          cargo build --locked --release -p ss-app --no-default-features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $base=(Get-Item target/release/screen-share.exe).Length
+          "Windows x64: baseline $base bytes; H.264 + HEVC $full bytes; delta $($full-$base) bytes. No vendor SDK redistributables." | Add-Content $env:GITHUB_STEP_SUMMARY
+          Copy-Item "$env:RUNNER_TEMP/screen-share-full.exe" target/release/screen-share.exe -Force
       - name: Record shipping binary sizes
         shell: pwsh
         run: |

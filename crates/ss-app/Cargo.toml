@@ -9,6 +9,10 @@ description = "screen-share desktop client (GPUI)"
 name = "screen-share"
 path = "src/main.rs"
 
+[features]
+default = ["native-hevc"]
+native-hevc = ["ss-core/native-hevc"]
+
 [dependencies]
 gpui-kit = "=0.7.1"
 ss-core.workspace = true
