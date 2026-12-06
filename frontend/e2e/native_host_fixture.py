@@ -19,7 +19,7 @@ async def main():
             async with client.ws_connect(
                 'ws://127.0.0.1:17800/ws', params={'role': 'publisher', 'token': 'ci-only-disposable'},
             ) as ws:
-                await Host(portal, video, ws).run()
+                await Host(portal, video, ws, exchange_mode=True).run()
     finally:
         video.stop()
 

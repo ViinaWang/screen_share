@@ -22,13 +22,20 @@ from exchange import Exchange, LABEL, MAX_PEERS, FILE_LIMIT, TEXT_LIMIT, read_lo
 
 
 class Host:
-    def __init__(self,portal,track,ws):
+    def __init__(self,portal,track,ws, *, exchange_mode=False):
         self.portal,self.track,self.ws=portal,track,ws
         self.grants=Grants();self.known={};self.pcs={};self.channels={};self.names={}
         self.relay=MediaRelay();self.ice=[];self.held=set();self.lock=asyncio.Lock()
         self.queue=asyncio.Queue(maxsize=128);self.epoch={};self.stop=asyncio.Event()
         self.jobs=set()
         self.exchange={}
+        # A controller may reach the terminal on the shared monitor. Modes are
+        # fixed for the lifetime of a portal session, not switchable via a command.
+        self._exchange_mode=exchange_mode
+
+    @property
+    def input_allowed(self):
+        return not self._exchange_mode and self.portal.controls
 
     def task(self,coro):
         task=asyncio.create_task(coro);self.jobs.add(task)
@@ -46,7 +53,7 @@ class Host:
     def status(self,notices=None):
         for p in list(self.channels):
             role='controller' if p==self.grants.owner else ('pending' if p in self.grants.pending else 'none')
-            o=dict(t='control',available=self.portal.controls,you=role,grant=self.grants.generation,paused=False,keyEnabled=False)
+            o=dict(t='control',available=self.input_allowed,you=role,grant=self.grants.generation,paused=False,keyEnabled=False)
             if self.grants.owner:o['controller']=self.names.get(self.grants.owner,self.grants.owner)
             if notices and p in notices:o['notice']=notices[p]
             self.send(p,o)
@@ -96,7 +103,7 @@ class Host:
             elif kind=='hello':
                 name=m.get('name')
                 if isinstance(name,str):self.names[p]=''.join(c for c in name if c.isprintable())[:32]
-            elif kind=='controlRequest' and self.portal.controls:
+            elif kind=='controlRequest' and self.input_allowed:
                 if p not in self.grants.pending and self.grants.request(p):
                     print('Control request from',p,repr(self.names.get(p,'')),'— type approve',p,'or deny',p,flush=True)
                 self.status()
@@ -104,7 +111,7 @@ class Host:
                 self.grants.pending.pop(p,None);self.status()
             elif kind=='controlRelease' and self.grants.owner==p:
                 self.grants.revoke();self.task(self.release_keys());self.status()
-            elif kind=='input' and self.portal.controls and self.grants.accepts(p,m.get('g')):
+            elif kind=='input' and self.input_allowed and self.grants.accepts(p,m.get('g')):
                 try:self.queue.put_nowait((p,m['g'],m.get('e')))
                 except asyncio.QueueFull:
                     self.grants.revoke();self.task(self.release_keys());self.status({p:dict(kind='revoked')})
@@ -129,7 +136,7 @@ class Host:
     async def consume(self):
         while True:
             p,g,e=await self.queue.get()
-            if not self.grants.accepts(p,g) or not self.portal.controls or not isinstance(e,dict):continue
+            if not self.grants.accepts(p,g) or not self.input_allowed or not isinstance(e,dict):continue
             if e.get('k')=='releaseAll':
                 await self.release_keys();continue
             async with self.lock:
@@ -179,6 +186,9 @@ class Host:
             exchange.close()
 
     async def exchange_command(self, cmd, args):
+        if not self._exchange_mode or self.portal.controls:
+            print('Exchange is off in a control session. Stop and start without --allow-control.', flush=True)
+            return
         p = args[0] if args else None
 
         def notice(message):
@@ -282,7 +292,7 @@ class Host:
                 if cmd=='stop':return
                 if cmd=='list':print(self.known,'controller:',self.grants.owner,'exchange:',list(self.exchange),flush=True)
                 elif cmd=='view' and p in self.known and not self.known[p]:self.known[p]=True;self.task(self.offer(p))
-                elif cmd=='approve' and p in self.channels and self.portal.controls:
+                elif cmd=='approve' and p in self.channels and self.input_allowed:
                     if self.grants.owner is not None:print('Revoke the existing controller first.',flush=True);continue
                     await self.release_keys()
                     if self.grants.approve(p):self.status({p:dict(kind='granted')});print('Controller:',p,flush=True)
@@ -323,9 +333,10 @@ async def run(args):
         await portal.connect();await portal.start(args.allow_control)
         track=Capture(portal)
         print('System input permission:', 'available, still needs per-viewer approval' if portal.controls else 'OFF',flush=True)
+        print('Terminal exchange:', 'OFF in control mode' if args.allow_control else 'available, still needs per-viewer and per-offer approval', flush=True)
         async with aiohttp.ClientSession() as client:
             async with client.ws_connect(args.url,params={'role':'publisher','token':token},heartbeat=20,max_msg_size=1024*1024) as ws:
-                await Host(portal,track,ws).run()
+                await Host(portal,track,ws,exchange_mode=not args.allow_control).run()
     finally:
         if track:track.stop()
         await portal.close()
@@ -334,6 +345,6 @@ async def run(args):
 if __name__=='__main__':
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--url',default='ws://127.0.0.1:7800/ws')
-    ap.add_argument('--allow-control',action='store_true',help='Request keyboard and pointer in the monitor portal picker; still requires local approval per viewer')
+    ap.add_argument('--allow-control',action='store_true',help='Request keyboard and pointer in the monitor portal picker; turns off terminal exchange for the session')
     try:asyncio.run(run(ap.parse_args()))
     except KeyboardInterrupt:pass

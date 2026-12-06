@@ -12,13 +12,15 @@ For a different machine use trusted `wss://host/ws`. The publisher token is prom
 
 ### Optional file and text exchange
 
+Launch **without** `--allow-control` for exchange mode. A session started with `--allow-control` never enables terminal exchange, even after revoking a viewer, because a controller may reach the host terminal on the shared display. To switch modes, stop sharing so the portal session and peer connections close, then start a fresh session.
+
 After a viewer is admitted and connected, type `exchange-on ID`. This opens a separate channel; it grants no keyboard or pointer control. The viewer client must be built from the matching branch. Type `help` to see all commands.
 
 - `send-file ID "my report.pdf"` offers the selected local file. `send-text ID "message.txt"` offers the selected UTF-8 text file, preserving line breaks. The viewer must accept before any bytes are sent. Use the browser publisher instead if you want clipboard buttons; this CLI never reads or writes the clipboard.
 - An incoming message prints its type, name, size and **offer ID**, never its contents. Type `accept ID OFFER_ID` to receive it into memory. Then type `save ID OFFER_ID "a new local name.txt"` to write it, or `discard ID OFFER_ID` to forget it. The remote name is never a local path. The destination must be new and on a filesystem supporting hard links; an existing file or symlink is never replaced.
 - `cancel ID` cancels an in-progress exchange. `exchange-off ID`, disconnecting, dropping the viewer, or stopping sharing discards unsaved content. Exchange can be enabled for up to three viewers; one transfer or unsaved delivery per viewer, 32 MiB per file, 64 KiB per UTF-8 text. Inactive transfers time out after 90 seconds and unsaved deliveries expire after 5 minutes.
 
-As with control approval, use the terminal on an unshared display or revoke a controller before typing paths/commands.
+As with control approval, keep the terminal on an unshared display if you do not want the viewer to see local paths or commands.
 
 ### Desktop and audio coverage
 
@@ -30,4 +32,4 @@ As with control approval, use the terminal on an unshared display or revoke a co
 
 Source references: [GNOME 43.1](https://github.com/GNOME/xdg-desktop-portal-gnome/blob/43.1/src/remotedesktop.c), [GNOME 48.0](https://github.com/GNOME/xdg-desktop-portal-gnome/blob/48.0/src/remotedesktop.c), [KDE 5.27.5](https://github.com/KDE/xdg-desktop-portal-kde/blob/v5.27.5/src/remotedesktop.cpp), [KDE 6.3.5](https://github.com/KDE/xdg-desktop-portal-kde/blob/v6.3.5/src/remotedesktop.cpp), [current KDE](https://github.com/KDE/xdg-desktop-portal-kde/blob/master/src/remotedesktop.cpp), [Hyprland portal manifest](https://github.com/hyprwm/xdg-desktop-portal-hyprland/blob/main/hyprland.portal). The CLI does not connect through EIS-only backends. It does not bypass the compositor; missing permissions leave control disabled, or stop the session if an input call fails.
 
-Native Wayland sends latest-frame video with H.264 preferred. The [ScreenCast picker](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html) selects video sources (monitor/window/virtual), not a PipeWire audio source. The CLI does not capture a default audio monitor or microphone elsewhere. For audio, use the portable browser publisher when the browser's picker explicitly offers audio for the chosen source; OS input will not be available in that mode. A native device chooser and real Wayland testing are still needed for native audio, international input behavior, HiDPI coordination, GPU encoding and H.265; this is not Windows feature parity.
+Control and exchange are **separate**, not simultaneous, modes in the native CLI. Native Wayland sends latest-frame video with H.264 preferred. The [ScreenCast picker](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html) selects video sources (monitor/window/virtual), not a PipeWire audio source. The CLI does not capture a default audio monitor or microphone elsewhere. For audio, use the portable browser publisher when the browser's picker explicitly offers audio for the chosen source; OS input will not be available in that mode. A native device chooser and real Wayland testing are still needed for native audio, international input behavior, HiDPI coordination, GPU encoding and H.265; this is not Windows feature parity.

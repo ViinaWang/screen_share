@@ -1,13 +1,18 @@
 import asyncio
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
 import uuid
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 from aiortc import RTCPeerConnection
 from exchange import CHUNK, FILE_LIMIT, LABEL, TEXT_LIMIT, Exchange, Offer, read_local, save_new
+from publisher import Host
 
 
 class DummyChannel:
@@ -132,6 +137,40 @@ class ExchangeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(out.stat().st_mode & 0o777, 0o600)
             self.assertEqual(original.read_bytes(), b'disposable')
             self.assertEqual(set(d.iterdir()), {out, original, link, fifo})
+
+    async def test_control_session_cannot_enable_or_save_even_after_revoke(self):
+        portal = SimpleNamespace(controls=True)
+        host = Host(portal, None, None)
+        pc = Mock(connectionState='connected')
+        host.pcs['test'] = pc
+        host.channels['test'] = DummyChannel()
+        self.assertTrue(host.input_allowed)
+        portal.controls = False
+        self.assertFalse(host.input_allowed)
+        with redirect_stdout(io.StringIO()) as out, patch('publisher.save_new') as save:
+            await host.exchange_command('exchange-on', ['test'])
+            await host.exchange_command('save', ['test', self.offer['id'], 'must-not-read'])
+        self.assertIn('Stop and start without --allow-control.', out.getvalue())
+        pc.createDataChannel.assert_not_called()
+        save.assert_not_called()
+        self.assertEqual(host.exchange, {})
+
+    async def test_exchange_session_never_forwards_queued_control(self):
+        portal = SimpleNamespace(controls=True, input=AsyncMock(), node=1, size=(320, 180))
+        host = Host(portal, None, None, exchange_mode=True)
+        host.grants.accepts = Mock(return_value=True)
+        self.assertFalse(host.input_allowed)
+        host.held.add(('NotifyKeyboardKeysym', 'iu', 65))
+        task = asyncio.create_task(host.consume())
+        try:
+            await host.queue.put(('test', 1, {'k': 'releaseAll'}))
+            await until(host.queue.empty)
+            portal.input.assert_not_awaited()
+            self.assertTrue(host.held)
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
 
     async def test_aiortc_loopback(self):
         a, b = RTCPeerConnection(), RTCPeerConnection()
