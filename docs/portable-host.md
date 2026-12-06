@@ -9,3 +9,5 @@ On KDE Plasma, Debian-family GNOME, and Hyprland Wayland sessions, use a current
 **Video**: browser WebRTC does per-peer encoding/negotiation. It can select H.265 when enabled and supported by its codec stack and the viewer’s SDP answer; different viewers can receive different codecs. A failed/stalled session retries without H.265. A reported capability is not proof that the active machine has a working hardware encoder/decoder. Browsers/OS/driver choose actual hardware or software; no NVIDIA/AMD codec libraries are embedded in this asset. This path does not change the Windows native encoder. Multiple peers can cost extra encode resources. Compare codec, decoder, frame rate, drops and bitrate in viewer Stats.
 
 CI runs a real Chromium publisher + viewer using a synthetic video track and tests human admission, data-channel text/file delivery, and revocation. This is **not** a GNOME, KDE, Hyprland, GPU or audio hardware test.
+
+For native picker-approved remote input on supported desktops, see [interactive Wayland host](../linux_host/README.md). This is a separate foreground mode; its platform limitations differ.

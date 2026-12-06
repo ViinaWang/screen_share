@@ -112,6 +112,7 @@ const session = new ViewerSession({
     disposeExchange?.();disposeExchange=undefined;exchangeButton.hidden=!channel;
     if(!channel){if(exchangeDialog.open)exchangeDialog.close();return;}
     disposeExchange=mountExchange($('exchange-mount'),channel,'host');
+    showControls();
   },
   phase: renderPhase,
   videoStream(stream) {

@@ -22,8 +22,8 @@ export function mountExchange(root:HTMLElement,ch:RTCDataChannel,peer:string) {
   });
   button('Offer file',()=>{const f=file.files?.[0];if(!f){status.textContent='Choose a file first.';return;}if(f.size>FILE_LIMIT){status.textContent='File exceeds 32 MiB.';return;}transfer.offer(f,'file',f.name);});
   button('Offer text',()=>{if(!area.value){status.textContent='Enter text first.';return;}transfer.offer(new Blob([area.value]),'text','Clipboard text');});
-  button('Read my clipboard',()=>{void navigator.clipboard?.readText().then(s=>{if(new Blob([s]).size>TEXT_LIMIT)throw Error();area.value=s;}).catch(()=>{status.textContent='Paste into the text field instead.';});});
-  button('Copy text locally',()=>{void navigator.clipboard?.writeText(area.value).then(()=>status.textContent='Copied locally.').catch(()=>{area.focus();area.select();status.textContent='Use your device’s Copy command.';});});
+  button('Read my clipboard',()=>{if(!navigator.clipboard?.readText){status.textContent='Paste into the text field instead.';area.focus();return;}void navigator.clipboard.readText().then(s=>{if(new Blob([s]).size>TEXT_LIMIT)throw Error();area.value=s;}).catch(()=>{status.textContent='Paste into the text field instead.';});});
+  button('Copy text locally',()=>{if(!navigator.clipboard?.writeText){area.focus();area.select();status.textContent='Use your device’s Copy command.';return;}void navigator.clipboard.writeText(area.value).then(()=>status.textContent='Copied locally.').catch(()=>{area.focus();area.select();status.textContent='Use your device’s Copy command.';});});
   const accept=button('Accept offer',()=>{accept.hidden=true;transfer.accept();});accept.hidden=true;
   button('Cancel exchange',()=>transfer.cancel());section.append(title,file,area,buttons,progress,status,result);root.append(section);
   return ()=>{clearResult();transfer.close();section.remove();};
