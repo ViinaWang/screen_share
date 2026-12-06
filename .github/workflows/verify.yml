@@ -1,0 +1,64 @@
+name: Screen Share verification
+on:
+  push:
+    branches: [feature/consented-wayland-viewer]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  viewer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: frontend/package.json
+      - run: pnpm -C frontend install --frozen-lockfile
+      - run: pnpm -C frontend test
+      - run: pnpm -C frontend build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viewer
+          path: frontend/dist
+  signaling:
+    runs-on: ubuntu-24.04
+    needs: viewer
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: viewer
+          path: frontend/dist
+      - run: cargo test --locked -p ss-protocol -p ss-signal
+  windows:
+    runs-on: windows-2025
+    needs: viewer
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: viewer
+          path: frontend/dist
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release -p ss-app -p ss-signal
+      - name: Record shipping binary sizes
+        shell: pwsh
+        run: |
+          Get-Item target/release/screen-share.exe,target/release/screen-share-signal.exe | Select-Object Name,Length | Format-Table | Out-String | Add-Content $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            target/release/screen-share.exe
+            target/release/screen-share-signal.exe
