@@ -210,7 +210,8 @@ export class ViewerSession {
       if (pc !== this.pc) { e.channel.close(); return; }
       if (e.channel.label === 'exchange-v1') {
         const ch=e.channel;this.exchangeChannel=ch;
-        const activate=()=>{if(this.pc===pc && this.exchangeChannel===ch)this.ev.exchange?.(ch);};
+        let mounted=false;
+        const activate=()=>{if(!mounted && this.pc===pc && this.exchangeChannel===ch){mounted=true;this.ev.exchange?.(ch);}};
         ch.addEventListener('open',activate,{once:true});
         ch.addEventListener('close',()=>{if(this.exchangeChannel===ch){this.exchangeChannel=undefined;this.ev.exchange?.(null);}},{once:true});
         if(ch.readyState==='open')activate();return;
