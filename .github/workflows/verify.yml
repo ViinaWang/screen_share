@@ -1,7 +1,7 @@
 name: Screen Share verification
 on:
   push:
-    branches: [feature/consented-wayland-viewer]
+    branches: [feature/consented-wayland-viewer, feature/native-wayland-exchange]
   pull_request:
 permissions:
   contents: read
@@ -62,7 +62,11 @@ jobs:
           package_json_file: frontend/package.json
       - run: pnpm -C frontend install --frozen-lockfile
       - run: cargo build --locked -p ss-signal
-      - name: Browser peer-to-peer admission, media and exchange
+      - name: Install native publisher dependencies for loopback
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-aiohttp python3-aiortc python3-av python3-numpy python3-dbus-next python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base
+      - name: Browser and native peer-to-peer admission, media and exchange
         shell: bash
         run: |
           SS_PUBLISHER_TOKEN=ci-only-disposable target/debug/screen-share-signal --listen 127.0.0.1:17800 > "$RUNNER_TEMP/screen-share-ci.log" 2>&1 &
@@ -70,6 +74,7 @@ jobs:
           trap 'kill "$server" 2>/dev/null || true' EXIT
           for _ in {1..30}; do curl -fsS http://127.0.0.1:17800/api/info >/dev/null && break; sleep 1; done
           node frontend/e2e/portable.mjs
+          node frontend/e2e/native-wayland.mjs
 
   windows:
     runs-on: windows-2025

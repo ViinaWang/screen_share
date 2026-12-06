@@ -6,6 +6,7 @@ import getpass
 import json
 import os
 import re
+import shlex
 import sys
 import time
 from urllib.parse import urlsplit
@@ -17,6 +18,7 @@ from aiortc.sdp import candidate_from_sdp
 from portal import Portal
 from capture import Capture
 from consent import Grants, translate
+from exchange import Exchange, LABEL, MAX_PEERS, FILE_LIMIT, TEXT_LIMIT, read_local, save_new
 
 
 class Host:
@@ -26,6 +28,7 @@ class Host:
         self.relay=MediaRelay();self.ice=[];self.held=set();self.lock=asyncio.Lock()
         self.queue=asyncio.Queue(maxsize=128);self.epoch={};self.stop=asyncio.Event()
         self.jobs=set()
+        self.exchange={}
 
     def task(self,coro):
         task=asyncio.create_task(coro);self.jobs.add(task)
@@ -58,6 +61,7 @@ class Host:
         self.epoch[p]=self.epoch.get(p,0)+1
         owner=self.grants.owner==p
         self.grants.leave(p)
+        self.close_exchange(p)
         if owner:await self.release_keys()
         self.channels.pop(p,None)
         pc=self.pcs.pop(p,None)
@@ -107,6 +111,7 @@ class Host:
         @ch.on('close')
         def channel_closed():
             if self.channels.get(p) is ch:
+                self.close_exchange(p)
                 owned=self.grants.owner==p;self.grants.leave(p)
                 if owned:self.task(self.release_keys())
                 self.status()
@@ -168,15 +173,114 @@ class Host:
                     c.sdpMid=d.get('sdpMid');c.sdpMLineIndex=d.get('sdpMLineIndex');await pc.addIceCandidate(c)
                 except (ValueError,KeyError):pass
 
+    def close_exchange(self, p):
+        exchange = self.exchange.get(p)
+        if exchange:
+            exchange.close()
+
+    async def exchange_command(self, cmd, args):
+        p = args[0] if args else None
+
+        def notice(message):
+            print(f'Exchange {p}: {message}', flush=True)
+
+        current = self.exchange.get(p)
+        if cmd == 'exchange-on' and len(args) == 1:
+            pc = self.pcs.get(p)
+            meta = self.channels.get(p)
+            if current:
+                notice('Already enabled.')
+            elif not pc or pc.connectionState != 'connected' or not meta or meta.readyState != 'open':
+                notice('Admit the viewer and wait for it to connect first.')
+            elif len(self.exchange) >= MAX_PEERS:
+                notice(f'At most {MAX_PEERS} viewers may have exchange enabled at once.')
+            else:
+                channel = pc.createDataChannel(LABEL, ordered=True)
+
+                def closed():
+                    if self.exchange.get(p) is entry:
+                        self.exchange.pop(p)
+                        notice('Disabled; unsaved data discarded.')
+
+                entry = Exchange(channel, notice, closed)
+                self.exchange[p] = entry
+                notice('Enabled for this viewer; each delivery still needs separate approval.')
+            return
+        if not current:
+            print('Exchange is not enabled for that viewer.', flush=True)
+            return
+        if cmd == 'exchange-off' and len(args) == 1:
+            current.close()
+        elif cmd == 'accept' and len(args) == 2:
+            if not current.accept(args[1]):
+                notice('No pending offer with that ID.')
+        elif cmd == 'cancel' and len(args) == 1:
+            current.cancel()
+        elif cmd == 'discard' and len(args) == 2:
+            if current.received and current.received.offer.id == args[1]:
+                current.discard()
+                notice('Unsaved delivery discarded.')
+            else:
+                notice('No unsaved delivery with that ID.')
+        elif cmd == 'save' and len(args) == 3:
+            delivery = current.received
+            if not delivery or delivery.offer.id != args[1]:
+                notice('No unsaved delivery with that ID.')
+                return
+            # Only the locally typed path is used, and only this separate command can write.
+            await asyncio.to_thread(save_new, args[2], delivery.data)
+            if current.received is delivery:
+                current.discard()
+            notice('Saved to the local path you selected.')
+        elif cmd in ('send-file', 'send-text') and len(args) == 2:
+            if current.busy or current.channel.readyState != 'open':
+                notice('Wait for the channel or finish the pending exchange first.')
+                return
+            is_text = cmd == 'send-text'
+            data = await asyncio.to_thread(read_local, args[1], TEXT_LIMIT if is_text else FILE_LIMIT)
+            if self.exchange.get(p) is current and not current.offer(
+                'text' if is_text else 'file',
+                'Clipboard text' if is_text else os.path.basename(args[1]), data
+            ):
+                notice('Could not offer the selection; check channel state, size and name.')
+        else:
+            print('Use help to see exchange commands.', flush=True)
+
     async def console(self):
         reader=asyncio.StreamReader();proto=asyncio.StreamReaderProtocol(reader)
         transport,_=await asyncio.get_running_loop().connect_read_pipe(lambda:proto,sys.stdin)
-        print('SHARING. Commands: list, view ID, approve ID, deny ID, revoke, drop ID, stop. Ctrl+C always stops.',flush=True)
+        help_text = (
+            'Commands: list, view ID, approve ID, deny ID, revoke, drop ID, stop.\n'
+            'Exchange: exchange-on ID, exchange-off ID, send-file ID PATH, send-text ID UTF8_PATH,\n'
+            '          accept ID OFFER_ID, cancel ID, save ID OFFER_ID NEW_PATH, discard ID OFFER_ID.\n'
+            'Quote paths containing spaces. Ctrl+C always stops.'
+        )
+        print('SHARING. Type help for commands. Ctrl+C always stops.', flush=True)
         try:
             while s:=await reader.readline():
-                parts=s.decode(errors='replace').strip().split();cmd=parts[0] if parts else '';p=parts[1] if len(parts)==2 else None
+                try:
+                    parts = shlex.split(s.decode(errors='replace'))
+                except ValueError:
+                    print('Unmatched quote; use help.', flush=True)
+                    continue
+                if not parts:
+                    continue
+                cmd=parts[0];p=parts[1] if len(parts)==2 else None
+                if cmd == 'help':
+                    print(help_text, flush=True)
+                    continue
+                if cmd in ('exchange-on', 'exchange-off', 'accept', 'cancel', 'discard', 'save', 'send-file', 'send-text'):
+                    try:
+                        await self.exchange_command(cmd, parts[1:])
+                    except FileExistsError:
+                        print('Destination exists. Choose a new local path.', flush=True)
+                    except UnicodeError:
+                        print('Select a UTF-8 text file.', flush=True)
+                    except (OSError, ValueError):
+                        print('Local file operation failed. Check the chosen path, permissions and size.', flush=True)
+                    continue
                 if cmd=='stop':return
-                if cmd=='list':print(self.known,'controller:',self.grants.owner,flush=True)
+                if cmd=='list':print(self.known,'controller:',self.grants.owner,'exchange:',list(self.exchange),flush=True)
                 elif cmd=='view' and p in self.known and not self.known[p]:self.known[p]=True;self.task(self.offer(p))
                 elif cmd=='approve' and p in self.channels and self.portal.controls:
                     if self.grants.owner is not None:print('Revoke the existing controller first.',flush=True);continue

@@ -1,6 +1,6 @@
 # Interactive native Wayland host (experimental)
 
-The browser publisher is the lowest-friction option for viewing and exchanging files. This **separate foreground publisher** additionally supports remote pointer, keyboard and Unicode input through XDG RemoteDesktop when available. It never opens a raw input device or restores earlier permission. There is no background service. It is a distinct publisher: stop any existing publisher first.
+The browser publisher is the lowest-friction option for viewing and exchanging files or clipboard text. This **separate foreground publisher** additionally supports remote pointer, keyboard and keysym input through XDG RemoteDesktop when available. It never opens a raw input device or restores earlier permission. There is no background service. It is a distinct publisher: stop any existing publisher first.
 
 On Debian-family systems install distro packages: `python3-aiohttp python3-aiortc python3-av python3-numpy python3-dbus-next python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base`, PipeWire, xdg-desktop-portal and your session’s native backend. On other distributions use their equivalents. Run from an interactive terminal, alongside a separately running `screen-share-signal` serving the matching viewer. Example:
 
@@ -10,6 +10,24 @@ python3 linux_host/publisher.py --url ws://127.0.0.1:7800/ws --allow-control
 
 For a different machine use trusted `wss://host/ws`. The publisher token is prompted without echo if not in `SS_PUBLISHER_TOKEN`. Choose a monitor and devices in the system picker, compare the viewer’s ID, and type `view ID` to admit it. A viewer then presses **Request control**. Only `approve ID` at the host grants control, not its name or QR. Use `deny ID`, `revoke`, `drop ID`, or `stop`. The foreground terminal and system sharing indicator remain visible. End capture in the system picker or Ctrl+C; no automatic resume. To avoid sharing your approval UI, keep the host terminal on an unshared display and use the compositor's trusted stop control if the shared desktop cannot be trusted.
 
-* **GNOME / KDE:** requires their working ScreenCast backend; remote input additionally needs a RemoteDesktop implementation supporting the portal Notify methods. Input and capture come from the **same** approved session. Incomplete device permissions or missing logical monitor size leave control disabled. If the compositor rejects an input method the host stops, rather than bypassing it.
-* **Hyprland:** ScreenCast-only portal backends work for viewing; a picker does not prove RemoteDesktop support. Omit `--allow-control` when unavailable. Full remote control is not claimed for a stock ScreenCast-only backend.
-* This native path currently sends bounded latest-frame video (one common source, H.264 preferred through aiortc), no system audio or exchange channel. Unlike the portable browser publisher it does not negotiate H.265. Desktop native GPU acceleration, compositor input, HiDPI and input method coverage require physical validation. No global input surveillance/local-key suppression is implemented.
+### Optional file and text exchange
+
+After a viewer is admitted and connected, type `exchange-on ID`. This opens a separate channel; it grants no keyboard or pointer control. The viewer client must be built from the matching branch. Type `help` to see all commands.
+
+- `send-file ID "my report.pdf"` offers the selected local file. `send-text ID "message.txt"` offers the selected UTF-8 text file, preserving line breaks. The viewer must accept before any bytes are sent. Use the browser publisher instead if you want clipboard buttons; this CLI never reads or writes the clipboard.
+- An incoming message prints its type, name, size and **offer ID**, never its contents. Type `accept ID OFFER_ID` to receive it into memory. Then type `save ID OFFER_ID "a new local name.txt"` to write it, or `discard ID OFFER_ID` to forget it. The remote name is never a local path. The destination must be new and on a filesystem supporting hard links; an existing file or symlink is never replaced.
+- `cancel ID` cancels an in-progress exchange. `exchange-off ID`, disconnecting, dropping the viewer, or stopping sharing discards unsaved content. Exchange can be enabled for up to three viewers; one transfer or unsaved delivery per viewer, 32 MiB per file, 64 KiB per UTF-8 text. Inactive transfers time out after 90 seconds and unsaved deliveries expire after 5 minutes.
+
+As with control approval, use the terminal on an unshared display or revoke a controller before typing paths/commands.
+
+### Desktop and audio coverage
+
+| Session | Video + manual exchange | Remote control |
+| --- | --- | --- |
+| Debian 12 GNOME (backend 43.1), Debian 13 GNOME (48.0) | Candidate with functioning XDG ScreenCast; physical testing outstanding | Both backend source versions implement keyboard/pointer Notify methods; the portal must grant both devices and report usable logical dimensions |
+| KDE Plasma 5.27, 6.3 and current backend | Same | The referenced sources still provide Notify methods; compositor behavior and HiDPI need physical testing |
+| Stock Hyprland | Candidate with functioning ScreenCast backend | Not provided by the standard Hyprland portal manifest; omit `--allow-control` |
+
+Source references: [GNOME 43.1](https://github.com/GNOME/xdg-desktop-portal-gnome/blob/43.1/src/remotedesktop.c), [GNOME 48.0](https://github.com/GNOME/xdg-desktop-portal-gnome/blob/48.0/src/remotedesktop.c), [KDE 5.27.5](https://github.com/KDE/xdg-desktop-portal-kde/blob/v5.27.5/src/remotedesktop.cpp), [KDE 6.3.5](https://github.com/KDE/xdg-desktop-portal-kde/blob/v6.3.5/src/remotedesktop.cpp), [current KDE](https://github.com/KDE/xdg-desktop-portal-kde/blob/master/src/remotedesktop.cpp), [Hyprland portal manifest](https://github.com/hyprwm/xdg-desktop-portal-hyprland/blob/main/hyprland.portal). The CLI does not connect through EIS-only backends. It does not bypass the compositor; missing permissions leave control disabled, or stop the session if an input call fails.
+
+Native Wayland sends latest-frame video with H.264 preferred. The [ScreenCast picker](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html) selects video sources (monitor/window/virtual), not a PipeWire audio source. The CLI does not capture a default audio monitor or microphone elsewhere. For audio, use the portable browser publisher when the browser's picker explicitly offers audio for the chosen source; OS input will not be available in that mode. A native device chooser and real Wayland testing are still needed for native audio, international input behavior, HiDPI coordination, GPU encoding and H.265; this is not Windows feature parity.
