@@ -48,6 +48,9 @@ async function enroll(page,scope) {
   const peer=await id(page);
   await until(()=>out.includes('Pair candidate '+peer+' '+fp));
   assert.equal(await page.locator('video').evaluate(v=>v.videoWidth),0);
+  send('trust '+peer+' '+scope+' '+'0'.repeat(64));
+  await until(()=>out.includes('Compare the full current fingerprint'));
+  assert.equal(await page.locator('video').evaluate(v=>v.videoWidth),0);
   send('trust '+peer+' '+scope+' '+fp);
   await phase(page,'live');
   assert.ok(await page.locator('video').evaluate(v=>v.videoWidth>0));
@@ -103,6 +106,7 @@ try {
   await until(()=>out.includes('Synthetic input: NotifyKeyboardKeycode'));
   send('untrust '+aKey);
   await until(()=>out.includes('Forgot device; affected sessions closed.'));
+  await a.waitForFunction(()=>window.__viewer.currentPhase!=='live' || window.__viewer.peerConnection?.connectionState!=='connected');
   await a.reload();await phase(a,'admission');
   assert.equal(await a.locator('video').evaluate(v=>v.videoWidth),0);
   await phase(b,'live');

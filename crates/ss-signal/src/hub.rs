@@ -185,6 +185,7 @@ impl Hub {
         let _ = tx.send(ServerToPublisher::Welcome {
             protocol: PROTOCOL_VERSION,
             max_viewers: self.cfg.max_viewers,
+            publisher_authenticated: check_token && self.cfg.publisher_token.as_deref().is_some_and(|t| !t.is_empty()),
             ice_servers: self.cfg.ice_servers.clone(),
         });
         // Existing viewers are announced so the publisher can offer to them.
@@ -257,6 +258,17 @@ mod tests {
     }
 
     #[test]
+    fn open_and_embedded_publishers_never_advertise_authentication() {
+        for (configured, check_token) in [(None, true), (Some(""), true), (Some("required"), false)] {
+            let hub = Hub::new(HubConfig {
+                publisher_token: configured.map(str::to_owned), ..Default::default()
+            });
+            let mut p = hub.connect_publisher(configured, check_token).unwrap();
+            assert!(matches!(drain(&mut p.rx)[0], ServerToPublisher::Welcome { publisher_authenticated: false, .. }));
+        }
+    }
+
+    #[test]
     fn relay_and_limits() {
         let hub = Hub::new(HubConfig { max_viewers: 2, publisher_token: Some("t".into()), ..Default::default() });
 
@@ -269,7 +281,7 @@ mod tests {
         assert!(hub.connect_publisher(None, false).is_err());
 
         let msgs = drain(&mut p.rx);
-        assert!(matches!(msgs[0], ServerToPublisher::Welcome { .. }));
+        assert!(matches!(msgs[0], ServerToPublisher::Welcome { publisher_authenticated: true, .. }));
         assert_eq!(msgs[1], ServerToPublisher::ViewerWantsOffer { viewer_id: v1.id.clone() });
         // Viewer was told the share is now idle.
         assert!(matches!(drain(&mut v1.rx)[0], ServerToViewer::ShareState { .. }));

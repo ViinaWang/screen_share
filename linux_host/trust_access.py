@@ -90,11 +90,25 @@ class TrustedAccess:
             h.status()
         elif h.grants.owner == p and p in self.auto_control:
             return  # renewed the currently active lease
-        elif h.grants.owner is None and h.grants.approve(p):
-            self.auto_control.add(p)
-            h.status({p:dict(kind='granted')})
+        elif h.grants.owner is None:
+            h.task(self.finish_control(p, proof))
         else:
             proof.release_control()
+
+    async def finish_control(self, p, proof):
+        h = self.host
+        def eligible():
+            return (self.peers.get(p) is proof and h.input_allowed and h.grants.owner is None
+                    and p in h.grants.pending and proof.key not in self.blocked
+                    and proof.valid('view') and proof.valid('control'))
+        # Serialize cleanup of a previous controller's held keys with a grant.
+        # An untrust/cancel/portal close during an awaited release must win.
+        async with h.lock:
+            if not eligible():return
+            await h.release_held_locked()
+            if eligible() and h.grants.approve(p):
+                self.auto_control.add(p)
+                h.status({p:dict(kind='granted')})
 
     async def command(self, cmd, args):
         h = self.host

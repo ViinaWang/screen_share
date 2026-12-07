@@ -57,10 +57,11 @@ class Host:
         self._exchange_mode=exchange_mode
         self.senders, self.subscriptions = {}, {}
         self.trust = TrustedAccess(self, trust_book) if trust_book else None
+        self.signal_ready = not self.trust
 
     @property
     def sharing(self):
-        return not self.stop.is_set() and not self.portal.dead.is_set()
+        return self.signal_ready and not self.stop.is_set() and not self.portal.dead.is_set()
 
     def can_view(self, p):
         return self.sharing and (self.known.get(p, False) or bool(self.trust and self.trust.valid_view(p)))
@@ -104,15 +105,18 @@ class Host:
         for p in list(self.channels):
             role='controller' if p==self.grants.owner else ('pending' if p in self.grants.pending else 'none')
             o=dict(t='control',available=self.input_allowed and self.can_view(p),you=role,grant=self.grants.generation,paused=False,keyEnabled=False)
-            if self.grants.owner:o['controller']=self.names.get(self.grants.owner,self.grants.owner)
+            if self.grants.owner and self.can_view(p):o['controller']=self.names.get(self.grants.owner,self.grants.owner)
             if notices and p in notices:o['notice']=notices[p]
             self.send(p,o)
 
     async def release_keys(self):
         async with self.lock:
-            held,self.held=self.held,set()
-            for member,sig,key in held:
-                with contextlib.suppress(Exception):await self.portal.input(member,sig,key,0)
+            await self.release_held_locked()
+
+    async def release_held_locked(self):
+        held,self.held=self.held,set()
+        for member,sig,key in held:
+            with contextlib.suppress(Exception):await self.portal.input(member,sig,key,0)
 
     async def disconnect(self,p,forget=False):
         self.epoch[p]=self.epoch.get(p,0)+1
@@ -226,6 +230,9 @@ class Host:
             if message.type!=aiohttp.WSMsgType.TEXT:break
             m=message.json();kind=m.get('type')
             if kind=='welcome':
+                if self.trust and m.get('publisherAuthenticated') is not True:
+                    raise RuntimeError('Trusted sharing requires a matching signaling server that enforces publisher authentication.')
+                self.signal_ready=True
                 self.ice=[RTCIceServer(urls=i['urls'],username=i.get('username'),credential=i.get('credential')) for i in m.get('iceServers',[])]
                 await self.ws.send_json(dict(type='shareState',share=dict(state='live',title='Wayland monitor',hasAudio=False)))
                 continue

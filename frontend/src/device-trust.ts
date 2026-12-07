@@ -59,6 +59,7 @@ export class DeviceTrust {
   private pendingUntil = 0;
   private controlling = false;
   private busy = false;
+  private paired = false;
   private button = document.querySelector<HTMLButtonElement>('#btn-device')!;
   private dialog = document.querySelector<HTMLDialogElement>('#device-dialog')!;
   private action = document.querySelector<HTMLButtonElement>('#device-create')!;
@@ -80,7 +81,7 @@ export class DeviceTrust {
   reset(): void {
     ++this.generation;
     this.hello = this.key = undefined;
-    this.pendingUntil = 0; this.controlling = false; this.busy = false;
+    this.pendingUntil = 0; this.controlling = false; this.busy = false; this.paired = false;
     this.waitingButton.hidden = this.button.hidden = true;
     this.fingerprint.textContent = '';
     if (this.dialog.open) this.dialog.close();
@@ -91,7 +92,7 @@ export class DeviceTrust {
   private draw(text: string): void {
     this.info.textContent = text;
     this.fingerprint.textContent = this.key?.fingerprint ?? '';
-    this.action.hidden = !this.supported || !this.hello?.pairing;
+    this.action.hidden = this.paired || !this.supported || !this.hello?.pairing;
     this.action.disabled = this.busy;
     this.action.textContent = this.key ? 'Show pairing request again' : 'Pair this browser';
     this.forget.hidden = !this.key;
@@ -119,6 +120,7 @@ export class DeviceTrust {
     } catch { if (generation === this.generation) { this.busy = false; this.draw('Browser key storage is unavailable. One-time admission still works.'); } }
   }
   state(m: TrustState): void {
+    this.paired = m.state === 'trusted-view' || m.state === 'trusted-control';
     this.waitingButton.hidden = !m.waiting;
     const text: Record<string,string> = {
       'unpaired':'Compare the complete fingerprint below with the host. No permission has been granted.',
@@ -158,6 +160,10 @@ export class DeviceTrust {
     if (!key || !hello || !this.supported || !validChallenge(m,hello,location.origin,this.id(),localFingerprint(this.sdp()))) return;
     if (m.scope === 'control' && !this.controlling && this.pendingUntil < Date.now()) return;
     try {
+      // Another tab may have removed this device since we loaded it. A cached
+      // CryptoKey must not silently renew after clearing site data.
+      const saved = await existing(hello.host);
+      if (generation !== this.generation || !saved || saved.fingerprint !== key.fingerprint) return;
       const sig = hex(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},key.privateKey,signedData(m)));
       if (generation !== this.generation || key !== this.key) return;
       this.send({t:'trustProof', scope:m.scope, nonce:m.nonce, public:key.public, sig});

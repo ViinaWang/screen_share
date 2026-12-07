@@ -79,6 +79,19 @@ class TrustTests(unittest.TestCase):
         self.assertFalse(self.peer.valid('view'))
         self.assertFalse(self.peer.verify(*self.sign()))
 
+    def test_renewal_needs_a_fresh_proof_before_the_old_lease_runs_out(self):
+        self.book.pair(self.key,'control')
+        first = self.sign()
+        self.assertTrue(self.peer.verify(*first))
+        self.assertTrue(self.peer.verify(*self.sign('control')))
+        self.t += LEASE_TTL - 20
+        self.assertTrue(self.peer.renew('view'))
+        self.assertFalse(self.peer.verify(*first))
+        self.assertTrue(self.peer.verify(*self.sign()))
+        self.t += 21
+        self.assertTrue(self.peer.valid('view'))
+        self.assertFalse(self.peer.valid('control'))
+
     def test_persistence_and_origin_binding(self):
         origin_id = self.book.host
         self.book.pair(self.key,'view')

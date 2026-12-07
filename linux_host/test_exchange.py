@@ -139,7 +139,7 @@ class ExchangeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(d.iterdir()), {out, original, link, fifo})
 
     async def test_control_session_cannot_enable_or_save_even_after_revoke(self):
-        portal = SimpleNamespace(controls=True)
+        portal = SimpleNamespace(controls=True, dead=asyncio.Event())
         host = Host(portal, None, None)
         pc = Mock(connectionState='connected')
         host.pcs['test'] = pc
@@ -156,7 +156,7 @@ class ExchangeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.exchange, {})
 
     async def test_exchange_session_never_forwards_queued_control(self):
-        portal = SimpleNamespace(controls=True, input=AsyncMock(), node=1, size=(320, 180))
+        portal = SimpleNamespace(controls=True, dead=asyncio.Event(), input=AsyncMock(), node=1, size=(320, 180))
         host = Host(portal, None, None, exchange_mode=True)
         host.grants.accepts = Mock(return_value=True)
         self.assertFalse(host.input_allowed)
