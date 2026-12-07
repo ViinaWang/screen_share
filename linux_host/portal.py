@@ -65,7 +65,7 @@ class Portal:
         await dbus('AddMatch', f"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{service}'")
         await dbus('AddMatch', f"type='signal',sender='{owner}',path='{path}',interface='{service}',member='ActiveChanged'")
         active = await self.call(service, 'GetActive', path=path, dest=owner)
-        if active.body != [False] or await dbus('GetNameOwner', service) != [owner] or self.dead.is_set():
+        if len(active.body) != 1 or active.body[0] is not False or await dbus('GetNameOwner', service) != [owner] or self.dead.is_set():
             raise RuntimeError('Desktop lock state not confirmed unlocked; trusted sharing was not started.')
         async def disconnected():
             try:await self.bus.wait_for_disconnect()
@@ -79,7 +79,7 @@ class Portal:
             self.dead.set()
         if self.lock_owner:
             if (m.sender == self.lock_owner and m.path == self.lock_path and m.interface == self.lock_service
-                    and m.member == 'ActiveChanged' and m.body != [False]):
+                    and m.member == 'ActiveChanged' and (len(m.body) != 1 or m.body[0] is not False)):
                 self.dead.set()
             if (m.sender == 'org.freedesktop.DBus' and m.interface == 'org.freedesktop.DBus'
                     and m.member == 'NameOwnerChanged' and m.body[:2] == [self.lock_service, self.lock_owner]):

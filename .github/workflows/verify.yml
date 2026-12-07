@@ -61,7 +61,7 @@ jobs:
         with:
           package_json_file: frontend/package.json
       - run: pnpm -C frontend install --frozen-lockfile
-      - run: cargo build --locked -p ss-signal
+      - run: cargo build --locked -p ss-signal --features bundle-viewer
       - name: Install native publisher dependencies for loopback
         run: |
           sudo apt-get update -qq
@@ -77,7 +77,14 @@ jobs:
           node frontend/e2e/native-wayland.mjs
           node frontend/e2e/trusted-viewer.mjs
       - name: Prepare Linux signaling executable for a loopback smoke test
-        run: strip -o "$RUNNER_TEMP/screen-share-signal" target/debug/screen-share-signal
+        shell: bash
+        run: |
+          strip -o "$RUNNER_TEMP/screen-share-signal" target/debug/screen-share-signal
+          # A dev build can silently read assets from the compile-time path. Move
+          # them out of reach before testing the exact executable we will upload.
+          mv frontend/dist "$RUNNER_TEMP/viewer-dist"
+          trap 'mv "$RUNNER_TEMP/viewer-dist" frontend/dist' EXIT
+          python3 scripts/smoke-signal.py "$RUNNER_TEMP/screen-share-signal"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x64-signal

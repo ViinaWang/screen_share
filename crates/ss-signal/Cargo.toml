@@ -9,6 +9,10 @@ description = "Signaling hub + viewer page hosting (embedded in the sharer, or s
 name = "screen-share-signal"
 path = "src/main.rs"
 
+[features]
+# Make a debug CI executable relocatable without altering live-asset development builds.
+bundle-viewer = ["rust-embed/debug-embed"]
+
 [dependencies]
 ss-protocol.workspace = true
 anyhow.workspace = true

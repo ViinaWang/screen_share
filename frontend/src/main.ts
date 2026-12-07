@@ -136,7 +136,13 @@ const session = new ViewerSession({
   meta(msg: MetaMessage) {
     if (msg.t === 'trustHello') void device.connected(msg);
     else if (msg.t === 'trustChallenge') void device.challenge(msg);
-    else if (msg.t === 'trustState') device.state(msg);
+    else if (msg.t === 'trustState') {
+      device.state(msg);
+      if (msg.state === 'revoked' || msg.state === 'expired') {
+        control.onChannel(false); device.cancelControl();
+        video.srcObject = audio.srcObject = null;
+      }
+    }
     else if (msg.t === 'control') device.controlStatus(msg.you);
     if (msg.t === 'info') encoderInfo = `${msg.encoder} @ ${msg.fps} fps`;
     control.onMeta(msg);
