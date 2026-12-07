@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import sys
 
-from dbus_next import PropertyAccess
+from dbus_next import Message, MessageType, PropertyAccess
 from dbus_next.aio import MessageBus
 from dbus_next.service import ServiceInterface, dbus_property, method
 
@@ -15,7 +15,7 @@ SERVICE = 'org.freedesktop.portal.Desktop'
 
 class Cast(ServiceInterface):
     def __init__(self):
-        super().__init__(SERVICE + '.ScreenCast')
+        super().__init__('org.freedesktop.portal.ScreenCast')
         self.session_attempts = 0
 
     @dbus_property(access=PropertyAccess.READ)
@@ -34,7 +34,7 @@ class Cast(ServiceInterface):
 
 class Input(ServiceInterface):
     def __init__(self):
-        super().__init__(SERVICE + '.RemoteDesktop')
+        super().__init__('org.freedesktop.portal.RemoteDesktop')
 
     @dbus_property(access=PropertyAccess.READ)
     def AvailableDeviceTypes(self) -> 'u':
@@ -64,6 +64,14 @@ async def main():
     cast = Cast()
     bus.export(ROOT, cast)
     await bus.request_name(SERVICE)
+    # dbus-next logs its expected UnknownInterface reply as a traceback. Keep
+    # that case explicit so test logs distinguish it from an unexpected error.
+    def absent_input(message):
+        if (message.message_type == MessageType.METHOD_CALL and message.path == ROOT
+                and message.interface == 'org.freedesktop.DBus.Properties' and message.member == 'Get'
+                and message.body == ['org.freedesktop.portal.RemoteDesktop', 'AvailableDeviceTypes']):
+            return Message.new_error(message,'org.freedesktop.DBus.Error.UnknownInterface','fixture has no RemoteDesktop')
+    bus.add_message_handler(absent_input)
     try:
         code, out, err = await run('--check-capabilities')
         assert code == 0, err
@@ -72,6 +80,7 @@ async def main():
         assert first['monitor_advertised'] and first['embedded_cursor_advertised']
         assert first['keyboard_advertised'] is None and first['pointer_advertised'] is None
         assert first['authorized'] is False and 'viewing' in first['control_note']
+        bus.remove_message_handler(absent_input)
         bus.export(ROOT, Input())
         code, out, err = await run('--check-capabilities')
         assert code == 0, err

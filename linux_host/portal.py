@@ -5,6 +5,7 @@ import secrets
 
 from dbus_next import Message, MessageType, Variant
 from dbus_next.aio import MessageBus
+from dbus_next.errors import AuthError
 
 SERVICE = 'org.freedesktop.portal.Desktop'
 ROOT = '/org/freedesktop/portal/desktop'
@@ -69,7 +70,10 @@ class Portal:
         return r
 
     async def connect(self):
-        self.bus = await MessageBus(negotiate_unix_fd=True).connect()
+        try:
+            self.bus = await asyncio.wait_for(MessageBus(negotiate_unix_fd=True).connect(), 10)
+        except (AuthError, EOFError, OSError, ValueError, TimeoutError):
+            raise PortalUnavailable('Cannot connect to the desktop session bus. Use the terminal inside the Wayland session.') from None
         async def dbus(member, value):
             return await self.call('org.freedesktop.DBus',member,'s',[value],path='/org/freedesktop/DBus',dest='org.freedesktop.DBus')
         self.owner = (await dbus('GetNameOwner',SERVICE)).body[0]
@@ -126,7 +130,7 @@ class Portal:
 
     async def watch_lock(self):
         # Never unlock/restore, infer state from idle time, or substitute an input backend.
-        # A missing or disappearing desktop-owned lock interface disables trusted sessions.
+        # A missing or disappearing desktop-owned lock interface prevents trusted viewing and control.
         desktop = desktop_kind()
         if not approved_lock_monitor(desktop):
             raise PortalUnavailable('No supported lock monitor for this desktop. Use one-time viewing.')
@@ -146,7 +150,7 @@ class Portal:
         await dbus('AddMatch', f"type='signal',sender='{owner}',path='{path}',interface='{service}',member='ActiveChanged'")
         active = await self.call(service, 'GetActive', path=path, dest=owner)
         if len(active.body) != 1 or active.body[0] is not False or await dbus('GetNameOwner', service) != [owner] or self.dead.is_set():
-            raise RuntimeError('Desktop lock state not confirmed unlocked; trusted sharing was not started.')
+            raise RuntimeError('Could not confirm that the desktop is unlocked. No share was started.')
 
     def signal(self,m):
         if m.message_type!=MessageType.SIGNAL:
