@@ -3,7 +3,7 @@ import { mountExchange } from './exchange-ui';
 import { RemoteControl } from './control';
 import type { LatencySummary } from './latency';
 import { GlassToGlass } from './measure';
-import type { MetaMessage, ShareState } from './protocol';
+import type { MetaMessage, NativeHostMode, ShareState } from './protocol';
 import { type Phase, type UiError, ViewerSession } from './session';
 import { ViewZoom } from './zoom';
 import type { StatsDigest } from './stats';
@@ -110,6 +110,30 @@ function renderPhase(phase: Phase, info: { share?: ShareState; error?: UiError; 
   }
 }
 
+const nativeModeButton = $<HTMLButtonElement>('native-mode');
+const nativeModeDialog = $<HTMLDialogElement>('native-mode-dialog');
+nativeModeButton.onclick = () => nativeModeDialog.showModal();
+$<HTMLButtonElement>('native-mode-close').onclick = () => nativeModeDialog.close();
+
+function renderNativeMode(mode?: NativeHostMode): void {
+  const entries: Record<NativeHostMode, [string, string]> = {
+    'hyprland-view': ['View only', 'The Hyprland host is sharing through the screen picker. This build has no verified lock-safe keyboard or pointer backend for Hyprland. Files and text can still be exchanged if the host enables Exchange for you.'],
+    'view-exchange': ['View only', 'Keyboard and pointer control are off in this share. Files and text can be exchanged if the host enables Exchange for you.'],
+    'portal-control': ['Control available', 'The host enabled keyboard and pointer in the system picker. You still need separate control permission. Another controller cannot be displaced. File and text exchange is off in this mode.'],
+    'view-only': ['View only', 'The host cannot grant keyboard or pointer control in this share.'],
+  };
+  const label = mode && Object.hasOwn(entries, mode) ? entries[mode] : undefined;
+  nativeModeButton.hidden = !label;
+  if (!label) {
+    if (nativeModeDialog.open) nativeModeDialog.close();
+    return;
+  }
+  const [title, detail] = label;
+  nativeModeButton.textContent = title;
+  $('native-mode-title').textContent = title;
+  $('native-mode-detail').textContent = detail;
+}
+
 const exchangeDialog=$<HTMLDialogElement>('exchange-dialog'), exchangeButton=$<HTMLButtonElement>('btn-exchange');
 let disposeExchange:(()=>void)|undefined;
 exchangeButton.onclick=()=>exchangeDialog.showModal();
@@ -143,12 +167,15 @@ const session = new ViewerSession({
         video.srcObject = audio.srcObject = null;
       }
     }
-    else if (msg.t === 'control') device.controlStatus(msg.you);
+    else if (msg.t === 'control') {
+      device.controlStatus(msg.you);
+      renderNativeMode(msg.nativeMode);
+    }
     if (msg.t === 'info') encoderInfo = `${msg.encoder} @ ${msg.fps} fps`;
     control.onMeta(msg);
   },
   metaChannel(open) {
-    if (!open) device.reset();
+    if (!open) { device.reset(); renderNativeMode(); }
     control.onChannel(open);
   },
 });

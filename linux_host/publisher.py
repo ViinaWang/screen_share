@@ -18,7 +18,7 @@ from aiortc.mediastreams import MediaStreamTrack, MediaStreamError
 from trusted import TrustBook, origin_from_url
 from trust_access import TrustedAccess
 from aiortc.sdp import candidate_from_sdp
-from portal import Portal
+from portal import Portal, approved_lock_monitor, control_unavailable_reason, desktop_kind
 from capture import Capture
 from consent import Grants, translate
 from exchange import Exchange, LABEL, MAX_PEERS, FILE_LIMIT, TEXT_LIMIT, read_local, save_new
@@ -45,7 +45,10 @@ class GatedTrack(MediaStreamTrack):
 
 
 class Host:
-    def __init__(self,portal,track,ws, *, exchange_mode=False, trust_book=None):
+    def __init__(self,portal,track,ws, *, exchange_mode=False, trust_book=None, desktop='other'):
+        if desktop == 'hyprland' and trust_book is not None:
+            raise ValueError('Trusted viewers are unavailable on Hyprland.')
+        self.desktop = desktop
         self.portal,self.track,self.ws=portal,track,ws
         self.grants=Grants();self.known={};self.pcs={};self.channels={};self.names={}
         self.relay=MediaRelay();self.ice=[];self.held=set();self.lock=asyncio.Lock()
@@ -86,7 +89,14 @@ class Host:
 
     @property
     def input_allowed(self):
-        return self.sharing and not self._exchange_mode and self.portal.controls
+        return self.sharing and self.desktop != 'hyprland' and not self._exchange_mode and self.portal.controls
+
+    @property
+    def native_mode(self):
+        if self.desktop == 'hyprland':return 'hyprland-view'
+        if self.input_allowed:return 'portal-control'
+        if self._exchange_mode:return 'view-exchange'
+        return 'view-only'
 
     def task(self,coro):
         task=asyncio.create_task(coro);self.jobs.add(task)
@@ -104,7 +114,7 @@ class Host:
     def status(self,notices=None):
         for p in list(self.channels):
             role='controller' if p==self.grants.owner else ('pending' if p in self.grants.pending else 'none')
-            o=dict(t='control',available=self.input_allowed and self.can_view(p),you=role,grant=self.grants.generation,paused=False,keyEnabled=False)
+            o=dict(t='control',available=self.input_allowed and self.can_view(p),nativeMode=self.native_mode,you=role,grant=self.grants.generation,paused=False,keyEnabled=False)
             if self.grants.owner and self.can_view(p):o['controller']=self.names.get(self.grants.owner,self.grants.owner)
             if notices and p in notices:o['notice']=notices[p]
             self.send(p,o)
@@ -234,7 +244,7 @@ class Host:
                     raise RuntimeError('Trusted sharing requires a matching signaling server that enforces publisher authentication.')
                 self.signal_ready=True
                 self.ice=[RTCIceServer(urls=i['urls'],username=i.get('username'),credential=i.get('credential')) for i in m.get('iceServers',[])]
-                await self.ws.send_json(dict(type='shareState',share=dict(state='live',title='Wayland monitor',hasAudio=False)))
+                await self.ws.send_json(dict(type='shareState',share=dict(state='live',title='Hyprland monitor' if self.desktop == 'hyprland' else 'Wayland monitor',hasAudio=False)))
                 continue
             if kind=='error':print('Signaling refused the session.',flush=True);break
             p=m.get('viewerId')
@@ -381,7 +391,7 @@ class Host:
                 elif cmd=='approve' and p in self.channels and self.input_allowed and self.can_view(p):
                     if self.grants.owner is not None:print('Revoke the existing controller first.',flush=True);continue
                     await self.release_keys()
-                    if self.grants.approve(p):self.status({p:dict(kind='granted')});print('Controller:',p,flush=True)
+                    if self.input_allowed and self.can_view(p) and self.grants.approve(p):self.status({p:dict(kind='granted')});print('Controller:',p,flush=True)
                 elif cmd=='deny' and p in self.grants.pending:
                     if self.trust:self.trust.release(p,block=True)
                     self.grants.deny(p);self.status({p:dict(kind='denied',retryAfterMs=3000)})
@@ -413,7 +423,38 @@ class Host:
             for p in list(self.known):await self.disconnect(p,True)
 
 
+async def diagnose():
+    """Print observations, not permission. Never talk to signaling or open a picker."""
+    portal = Portal()
+    desktop = desktop_kind()
+    ready = False
+    try:
+        try:
+            await portal.connect()
+            ready = True
+        except (RuntimeError, OSError, TimeoutError, ValueError):
+            pass
+        caps = await portal.capabilities() if ready else dict.fromkeys((
+            'monitor_advertised', 'embedded_cursor_advertised', 'keyboard_advertised', 'pointer_advertised'))
+        if not approved_lock_monitor(desktop):
+            reason = control_unavailable_reason(desktop)
+        elif not all(caps[k] for k in ('keyboard_advertised', 'pointer_advertised')):
+            reason = 'RemoteDesktop keyboard and pointer could not both be confirmed.'
+        else:
+            reason = 'Advertised only. The local lock monitor and picker still must approve this session.'
+        print(json.dumps(dict(desktop=desktop, portal_reached=ready, **caps,
+                              authorized=False, control_note=reason), indent=2), flush=True)
+    finally:
+        await portal.close()
+
+
 async def run(args):
+    if args.check_capabilities:
+        await diagnose()
+        return
+    desktop = desktop_kind()
+    if (args.allow_control or args.trusted_viewers) and not approved_lock_monitor(desktop):
+        raise SystemExit(control_unavailable_reason(desktop))
     u=urlsplit(args.url)
     if u.username or u.password or u.query or u.fragment or u.path!='/ws' or not (u.scheme=='wss' or u.scheme=='ws' and u.hostname in ('localhost','127.0.0.1','::1')):
         raise SystemExit('Use wss://server/ws (or ws://127.0.0.1:port/ws) without credentials in the URL.')
@@ -423,18 +464,27 @@ async def run(args):
     try:
         if args.trusted_viewers:
             if not token:raise SystemExit('Trusted viewers require publisher authentication.')
-            try:book=TrustBook(args.trusted_viewers, origin_from_url(args.url))
-            except (OSError,ValueError) as e:raise SystemExit(str(e)) from e
+            try:origin=origin_from_url(args.url)
+            except ValueError as e:raise SystemExit(str(e)) from e
         await portal.connect()
-        if book:await portal.watch_lock()
-        await portal.start(args.allow_control)
+        await portal.start_checked(args.allow_control, monitor_lock=bool(args.trusted_viewers),
+                                   show_cursor=args.show_cursor)
+        if args.trusted_viewers:
+            try:book=TrustBook(args.trusted_viewers, origin)
+            except (OSError,ValueError) as e:raise SystemExit(str(e)) from e
         if portal.dead.is_set():raise SystemExit('Desktop locked or portal session ended.')
         track=Capture(portal)
         print('System input permission:', 'available, still needs per-viewer approval' if portal.controls else 'OFF',flush=True)
+        if desktop == 'hyprland':
+            print('Hyprland: view only. Exchange requires separate approval; keyboard and pointer control are unavailable.',flush=True)
+        if args.show_cursor:
+            print('Capture: requested embedded cursor from the system portal.', flush=True)
         print('Terminal exchange:', 'OFF in control mode' if args.allow_control else 'available, still needs per-viewer and per-offer approval', flush=True)
         async with aiohttp.ClientSession() as client:
             async with client.ws_connect(args.url,params={'role':'publisher','token':token},heartbeat=20,max_msg_size=1024*1024) as ws:
-                await Host(portal,track,ws,exchange_mode=not args.allow_control,trust_book=book).run()
+                await Host(portal,track,ws,exchange_mode=not args.allow_control,trust_book=book,desktop=desktop).run()
+    except (RuntimeError, TimeoutError) as e:
+        raise SystemExit(f'Native share stopped: {e or type(e).__name__}') from e
     finally:
         if track:track.stop()
         await portal.close()
@@ -444,6 +494,8 @@ async def run(args):
 if __name__=='__main__':
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--url',default='ws://127.0.0.1:7800/ws')
+    ap.add_argument('--check-capabilities',action='store_true',help='Report what the current portal advertises without a picker, token or sharing')
+    ap.add_argument('--show-cursor',action='store_true',help='Request a visible cursor in the monitor stream if the system portal supports it')
     ap.add_argument('--trusted-viewers',metavar='PRIVATE_DIR',help='Opt in to paired browser devices; requires trusted HTTPS/WSS, a publisher token and a working desktop lock monitor')
     ap.add_argument('--allow-control',action='store_true',help='Request keyboard and pointer in the monitor portal picker; turns off terminal exchange for the session')
     try:asyncio.run(run(ap.parse_args()))

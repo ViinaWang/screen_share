@@ -11,7 +11,7 @@ const dir=await mkdtemp(join(tmpdir(),'screen-share-wayland-'));
 const textPath=join(dir,'outgoing text.txt'), filePath=join(dir,'received fixture.bin');
 const greeting='From the terminal, 你好\nSecond line\n';
 await writeFile(textPath,greeting);
-const host=spawn('/usr/bin/python3',['-u','frontend/e2e/native_host_fixture.py'],{stdio:['pipe','pipe','pipe']});
+const host=spawn('/usr/bin/python3',['-u','frontend/e2e/native_host_fixture.py'],{stdio:['pipe','pipe','pipe'],env:{...process.env,SS_CI_HYPRLAND:'1'}});
 let output='', stderr='';
 host.stdout.on('data',b=>{output+=b;});
 host.stderr.on('data',b=>{stderr+=b;});
@@ -39,6 +39,10 @@ try {
     send('view '+id);
     await view.waitForFunction(()=>document.querySelector('video').videoWidth>0,{},{timeout:30_000});
     assert.equal(await view.locator('#btn-control').isVisible(),false);
+    await view.locator('#native-mode').click();
+    const mode=view.getByRole('dialog',{name:'View only'});
+    assert.match(await mode.textContent(),/no verified lock-safe keyboard or pointer backend for Hyprland/);
+    await mode.getByRole('button',{name:'Close'}).click();
     assert.equal(await view.locator('#btn-exchange').isVisible(),false);
     const mark=output.length;
     send('exchange-on '+id);
@@ -71,7 +75,8 @@ try {
     await view.waitForFunction(()=>window.__viewer.currentPhase==='live'&&document.querySelector('video').videoWidth>0);
     send('stop');
     await view.waitForFunction(()=>['idle','offline'].includes(window.__viewer.currentPhase));
-    console.log('PASS: native publisher admission, video, gated text/file exchange, explicit local save, revoke and stop.');
+    await view.locator('#native-mode').waitFor({state:'hidden'});
+    console.log('PASS: native publisher admission, synthetic video, Hyprland view-only UI, gated text/file exchange, explicit local save, revoke and stop.');
 } catch(error) {
     console.log('Native host terminal:',output,'\nNative host stderr:',stderr);
     throw error;

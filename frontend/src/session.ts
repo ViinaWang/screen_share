@@ -243,6 +243,12 @@ export class ViewerSession {
         opened = true; this.startClockSync(); this.ev.metaChannel(true);
       };
       e.channel.onopen = open;
+      e.channel.onclose = () => {
+        if (this.pc !== pc || this.meta !== e.channel) return;
+        this.meta = undefined;
+        clearInterval(this.pingTimer);
+        this.ev.metaChannel(false);
+      };
       if (e.channel.readyState === 'open') open();
     };
     pc.onicecandidate = (e) => {

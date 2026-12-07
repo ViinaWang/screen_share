@@ -32,6 +32,7 @@
         <span id="status" class="pill" data-phase="connecting"><i></i><span id="status-text">Connecting</span></span>
         <span id="title" class="title"></span>
         <span id="viewer-id" class="pill subtle" title="Tell this ID to the host"></span>
+        <button id="native-mode" class="pill" type="button" aria-haspopup="dialog" hidden></button>
         <span id="control-badge" class="pill control-badge" hidden></span>
         <span id="latency-badge" class="pill subtle" hidden title="Capture → display latency (p50)"></span>
       </header>
@@ -92,6 +93,11 @@
         <table><tbody id="stats-body"></tbody></table>
       </aside>
 
+      <dialog id="native-mode-dialog" aria-labelledby="native-mode-title" aria-describedby="native-mode-detail">
+        <h2 id="native-mode-title">Sharing mode</h2>
+        <p id="native-mode-detail"></p>
+        <button type="button" id="native-mode-close">Close</button>
+      </dialog>
       <dialog id="device-dialog" aria-labelledby="device-title">
         <h2 id="device-title">This browser’s access</h2>
         <p id="device-info" role="status"></p>

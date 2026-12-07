@@ -89,7 +89,11 @@ export type ControlNotice =
   | { kind: 'unavailable'; reason: string }
   | { kind: 'badKey' };
 
+export type NativeHostMode = 'hyprland-view' | 'view-exchange' | 'portal-control' | 'view-only';
+
 export interface ControlStatus {
+  /** Native Linux extension: describes the host mode, not an individual grant. */
+  nativeMode?: NativeHostMode;
   /** The current share can be controlled at all (whole-screen shares only). */
   available: boolean;
   you: ControlRole;

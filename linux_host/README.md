@@ -2,11 +2,15 @@
 
 The browser publisher is the lowest-friction option for viewing and exchanging files or clipboard text. This **separate foreground publisher** additionally supports remote pointer, keyboard and keysym input through XDG RemoteDesktop when available. It never opens a raw input device or restores earlier permission. There is no background service. It is a distinct publisher: stop any existing publisher first.
 
+On Hyprland, use [the view-only runbook](../docs/hyprland-capabilities.md): one-time viewer admission, optional embedded cursor and separately approved text/file exchange. Neither control nor persistent trust is enabled there.
+
 On Debian-family systems install distro packages: `python3-aiohttp python3-cryptography python3-aiortc python3-av python3-numpy python3-dbus-next python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base`, PipeWire, xdg-desktop-portal and your session’s native backend. On other distributions use their equivalents. Run from an interactive terminal, alongside a separately running `screen-share-signal` serving the matching viewer. Example:
 
 ```sh
 python3 linux_host/publisher.py --url ws://127.0.0.1:7800/ws --allow-control
 ```
+
+Use `--check-capabilities` for a read-only report of this session's current portal. It never asks for a token or opens a picker. Add `--show-cursor` only if you want the cursor embedded and the report advertises it. Control mode requires an unlocked, monitored GNOME/KDE Wayland session and a successful combined picker; failure does not start a different mode automatically.
 
 For a different machine use trusted `wss://host/ws`. The publisher token is prompted without echo if not in `SS_PUBLISHER_TOKEN`. Choose a monitor and devices in the system picker, compare the viewer’s ID, and type `view ID` to admit it. A viewer then presses **Request control**. By default, only `approve ID` at the host grants control, not its name or QR. Trial opt-in persistent pairing is described below. Use `deny ID`, `revoke`, `drop ID`, or `stop`. The foreground terminal and system sharing indicator remain visible. End capture in the system picker or Ctrl+C; no automatic resume. To avoid sharing your approval UI, keep the host terminal on an unshared display and use the compositor's trusted stop control if the shared desktop cannot be trusted.
 
@@ -28,7 +32,7 @@ As with control approval, keep the terminal on an unshared display if you do not
 | --- | --- | --- |
 | Debian 12 GNOME (backend 43.1), Debian 13 GNOME (48.0) | Candidate with functioning XDG ScreenCast; physical testing outstanding | Both backend source versions implement keyboard/pointer Notify methods; the portal must grant both devices and report usable logical dimensions |
 | KDE Plasma 5.27, 6.3 and current backend | Same | The referenced sources still provide Notify methods; compositor behavior and HiDPI need physical testing |
-| Stock Hyprland | Candidate with functioning ScreenCast backend | Not provided by the standard Hyprland portal manifest; omit `--allow-control` |
+| Stock Hyprland | Candidate with functioning ScreenCast backend | View only in this build; see [why and the test gates](../docs/hyprland-capabilities.md) |
 
 Source references: [GNOME 43.1](https://github.com/GNOME/xdg-desktop-portal-gnome/blob/43.1/src/remotedesktop.c), [GNOME 48.0](https://github.com/GNOME/xdg-desktop-portal-gnome/blob/48.0/src/remotedesktop.c), [KDE 5.27.5](https://github.com/KDE/xdg-desktop-portal-kde/blob/v5.27.5/src/remotedesktop.cpp), [KDE 6.3.5](https://github.com/KDE/xdg-desktop-portal-kde/blob/v6.3.5/src/remotedesktop.cpp), [current KDE](https://github.com/KDE/xdg-desktop-portal-kde/blob/master/src/remotedesktop.cpp), [Hyprland portal manifest](https://github.com/hyprwm/xdg-desktop-portal-hyprland/blob/main/hyprland.portal). The CLI does not connect through EIS-only backends. It does not bypass the compositor; missing permissions leave control disabled, or stop the session if an input call fails.
 

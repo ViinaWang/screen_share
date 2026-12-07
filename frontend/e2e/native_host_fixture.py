@@ -28,7 +28,8 @@ async def main():
             async with client.ws_connect(
                 url, ssl=tls, params={'role': 'publisher', 'token': 'ci-only-disposable'},
             ) as ws:
-                await Host(portal, video, ws, exchange_mode=not controls, trust_book=book).run()
+                await Host(portal, video, ws, exchange_mode=not controls, trust_book=book,
+                           desktop='hyprland' if os.getenv('SS_CI_HYPRLAND')=='1' else 'other').run()
     finally:
         video.stop()
         if book:book.close()

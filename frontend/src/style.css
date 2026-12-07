@@ -649,3 +649,6 @@ dialog::backdrop {background: #0009;} dialog h2 {margin-top: 0} dialog label {di
 #device-dialog::backdrop { background: rgba(0,0,0,.65); }
 #device-dialog button { margin: .2rem; }
 #device-fingerprint { display: block; overflow-wrap: anywhere; user-select: all; }
+
+#native-mode { pointer-events: auto; max-width: 42vw; overflow: hidden; text-overflow: ellipsis; display: block; }
+#native-mode-dialog { line-height: 1.5; }

@@ -1,7 +1,7 @@
 name: Screen Share verification
 on:
   push:
-    branches: [feature/consented-wayland-viewer, feature/native-wayland-exchange, trial/trusted-viewer-reconnect]
+    branches: [feature/consented-wayland-viewer, feature/native-wayland-exchange, trial/trusted-viewer-reconnect, trial/hyprland-capabilities]
   pull_request:
 permissions:
   contents: read
@@ -17,10 +17,12 @@ jobs:
       - name: Install distro portal/media bindings
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y python3-aiohttp python3-cryptography python3-aiortc python3-av python3-numpy python3-dbus-next python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base
+          sudo apt-get install -y --no-install-recommends python3-aiohttp python3-cryptography python3-aiortc python3-av python3-numpy python3-dbus-next python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base
       - run: /usr/bin/python3 -m compileall -q linux_host
       - run: /usr/bin/python3 -m unittest discover -s linux_host -p 'test_*.py' -v
       - run: /usr/bin/python3 linux_host/publisher.py --help
+      - name: Confirm native diagnostics via a private D-Bus portal fixture
+        run: dbus-run-session -- /usr/bin/python3 frontend/e2e/native_portal_fixture.py
       - uses: actions/upload-artifact@v4
         with:
           name: wayland-host
@@ -65,7 +67,7 @@ jobs:
       - name: Install native publisher dependencies for loopback
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y python3-aiohttp python3-cryptography python3-aiortc python3-av python3-numpy python3-dbus-next python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base
+          sudo apt-get install -y --no-install-recommends python3-aiohttp python3-cryptography python3-aiortc python3-av python3-numpy python3-dbus-next python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base
       - name: Browser and native peer-to-peer admission, media and exchange
         shell: bash
         run: |
