@@ -45,8 +45,15 @@ export type ServerToViewer =
   | { type: 'error'; code: ErrorCode; message: string }
   | { type: 'pong'; t: number; serverTime: number };
 
+// Native host extension on the encrypted meta channel. Other hosts ignore these messages.
+export type TrustScope = 'view' | 'control';
+export type TrustHello = { t:'trustHello'; origin:string; host:string; waiting:boolean; pairing:boolean };
+export type TrustChallenge = { t:'trustChallenge'; origin:string; host:string; peer:string; scope:TrustScope; nonce:string; dtls:string };
+export type TrustState = { t:'trustState'; state:string; waiting:boolean };
+
 /** Sharer → viewer messages on the `meta` data channel (times: sharer unix µs). */
 export type MetaMessage =
+  | TrustHello | TrustChallenge | TrustState
   | { t: 'frame'; rtp: number; captureUs: number; encodedUs: number; keyframe: boolean; width: number; height: number }
   | { t: 'pong'; id: number; c: number; serverUs: number }
   | { t: 'info'; encoder: string; fps: number; bitrateKbps: number }
@@ -54,6 +61,8 @@ export type MetaMessage =
   | { t: 'cursor'; x: number; y: number };
 
 export type MetaRequest =
+  | { t:'trustStart' }
+  | { t:'trustProof'; scope:TrustScope; public:string; sig:string; nonce:string }
   | { t: 'ping'; id: number; c: number }
   | { t: 'hello'; name: string }
   | { t: 'controlRequest'; key?: string }

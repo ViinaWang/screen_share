@@ -1,7 +1,7 @@
 name: Screen Share verification
 on:
   push:
-    branches: [feature/consented-wayland-viewer, feature/native-wayland-exchange]
+    branches: [feature/consented-wayland-viewer, feature/native-wayland-exchange, trial/trusted-viewer-reconnect]
   pull_request:
 permissions:
   contents: read
@@ -17,7 +17,7 @@ jobs:
       - name: Install distro portal/media bindings
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y python3-aiohttp python3-aiortc python3-av python3-numpy python3-dbus-next python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base
+          sudo apt-get install -y python3-aiohttp python3-cryptography python3-aiortc python3-av python3-numpy python3-dbus-next python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base
       - run: /usr/bin/python3 -m compileall -q linux_host
       - run: /usr/bin/python3 -m unittest discover -s linux_host -p 'test_*.py' -v
       - run: /usr/bin/python3 linux_host/publisher.py --help
@@ -65,7 +65,7 @@ jobs:
       - name: Install native publisher dependencies for loopback
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y python3-aiohttp python3-aiortc python3-av python3-numpy python3-dbus-next python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base
+          sudo apt-get install -y python3-aiohttp python3-cryptography python3-aiortc python3-av python3-numpy python3-dbus-next python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base
       - name: Browser and native peer-to-peer admission, media and exchange
         shell: bash
         run: |
@@ -75,6 +75,13 @@ jobs:
           for _ in {1..30}; do curl -fsS http://127.0.0.1:17800/api/info >/dev/null && break; sleep 1; done
           node frontend/e2e/portable.mjs
           node frontend/e2e/native-wayland.mjs
+          node frontend/e2e/trusted-viewer.mjs
+      - name: Prepare Linux signaling executable for a loopback smoke test
+        run: strip -o "$RUNNER_TEMP/screen-share-signal" target/debug/screen-share-signal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64-signal
+          path: ${{ runner.temp }}/screen-share-signal
 
   windows:
     runs-on: windows-2025

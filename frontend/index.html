@@ -23,6 +23,7 @@
           <h1 id="overlay-title">Connecting…</h1>
           <p id="overlay-detail"></p>
           <p id="overlay-hint" class="hint"></p>
+          <button id="waiting-device" type="button" hidden aria-haspopup="dialog">Device access</button>
           <button id="retry" type="button" hidden>Retry now</button>
         </div>
       </div>
@@ -36,6 +37,7 @@
       </header>
 
       <nav class="toolbar" aria-label="Viewer controls">
+        <button id="btn-device" type="button" hidden aria-haspopup="dialog">Device access</button>
         <button id="btn-exchange" type="button" hidden aria-haspopup="dialog">Exchange</button>
         <button id="btn-layout" type="button" hidden aria-haspopup="dialog">Keypad</button>
         <div id="keys" class="keys" role="toolbar" aria-label="Special keys" hidden>
@@ -90,6 +92,15 @@
         <table><tbody id="stats-body"></tbody></table>
       </aside>
 
+      <dialog id="device-dialog" aria-labelledby="device-title">
+        <h2 id="device-title">This browser’s access</h2>
+        <p id="device-info" role="status"></p>
+        <code id="device-fingerprint" aria-label="Public key fingerprint"></code>
+        <p>Pairing does not start a share or enable file exchange. Clearing this site’s data removes its private key.</p>
+        <button type="button" id="device-create" hidden>Pair this browser</button>
+        <button type="button" id="device-forget" hidden>Forget on this browser</button>
+        <button type="button" id="device-close">Close</button>
+      </dialog>
       <dialog id="exchange-dialog" aria-label="File and text exchange"><button id="close-exchange" type="button">Close</button><div id="exchange-mount"></div></dialog>
       <dialog id="layout-dialog" aria-labelledby="layout-title">
         <h2 id="layout-title">Custom keypad</h2><p>Tap a shortcut to send it. Create up to eight shortcuts using Ctrl, Alt, Shift or Meta with a key.</p>

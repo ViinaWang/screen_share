@@ -22,6 +22,8 @@ class Portal:
         self.node = self.serial = None
         self.size = None
         self.controls = False
+        self.lock_owner = self.lock_service = self.lock_path = None
+        self.lock_watch = None
 
     async def call(self, iface, member, signature='', body=None, *, path=ROOT, dest=SERVICE):
         r = await asyncio.wait_for(self.bus.call(Message(destination=dest, path=path, interface=iface,
@@ -40,11 +42,48 @@ class Portal:
             await dbus('AddMatch',f"type='signal',sender='{self.owner}',interface='{iface}'")
         await dbus('AddMatch',f"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{SERVICE}'")
 
+    async def watch_lock(self):
+        # Never unlock/restore, infer state from idle time, or substitute an input backend.
+        # A missing or disappearing desktop-owned lock interface disables trusted sessions.
+        desktop = os.environ.get('XDG_CURRENT_DESKTOP', '').upper().split(':')
+        if os.environ.get('XDG_SESSION_TYPE') != 'wayland':
+            raise RuntimeError('Trusted viewers require an active supported Wayland desktop.')
+        if 'GNOME' in desktop:
+            service, path = 'org.gnome.ScreenSaver', '/org/gnome/ScreenSaver'
+        elif 'KDE' in desktop:
+            service, path = 'org.freedesktop.ScreenSaver', '/org/freedesktop/ScreenSaver'
+        else:
+            raise RuntimeError('No supported lock monitor for this desktop. Use one-time admission.')
+
+        async def dbus(member, value):
+            r = await self.call('org.freedesktop.DBus', member, 's', [value],
+                                path='/org/freedesktop/DBus', dest='org.freedesktop.DBus')
+            return r.body
+
+        owner, = await dbus('GetNameOwner', service)
+        self.lock_owner, self.lock_service, self.lock_path = owner, service, path
+        await dbus('AddMatch', f"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{service}'")
+        await dbus('AddMatch', f"type='signal',sender='{owner}',path='{path}',interface='{service}',member='ActiveChanged'")
+        active = await self.call(service, 'GetActive', path=path, dest=owner)
+        if active.body != [False] or await dbus('GetNameOwner', service) != [owner] or self.dead.is_set():
+            raise RuntimeError('Desktop lock state not confirmed unlocked; trusted sharing was not started.')
+        async def disconnected():
+            try:await self.bus.wait_for_disconnect()
+            finally:self.dead.set()
+        self.lock_watch = asyncio.create_task(disconnected())
+
     def signal(self,m):
         if m.message_type!=MessageType.SIGNAL:
             return
         if m.sender=='org.freedesktop.DBus' and m.member=='NameOwnerChanged' and m.body[0]==SERVICE and m.body[1]==self.owner:
             self.dead.set()
+        if self.lock_owner:
+            if (m.sender == self.lock_owner and m.path == self.lock_path and m.interface == self.lock_service
+                    and m.member == 'ActiveChanged' and m.body != [False]):
+                self.dead.set()
+            if (m.sender == 'org.freedesktop.DBus' and m.interface == 'org.freedesktop.DBus'
+                    and m.member == 'NameOwnerChanged' and m.body[:2] == [self.lock_service, self.lock_owner]):
+                self.dead.set()
         if m.sender!=self.owner:
             return
         if m.interface==SESSION and m.path==self.session and m.member=='Closed':
@@ -106,4 +145,6 @@ class Portal:
             except Exception: pass
         if self.fd is not None:
             os.close(self.fd);self.fd=None
+        if self.lock_watch:
+            self.lock_watch.cancel();await asyncio.gather(self.lock_watch,return_exceptions=True)
         if self.bus:self.bus.disconnect()

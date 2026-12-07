@@ -1,3 +1,4 @@
+import { DeviceTrust } from './device-trust';
 import { mountExchange } from './exchange-ui';
 import { RemoteControl } from './control';
 import type { LatencySummary } from './latency';
@@ -38,6 +39,7 @@ const PHASE_TEXT: Record<Phase, string> = {
   connecting: 'Connecting',
   offline: 'Sharer offline',
   idle: 'Not sharing',
+  admission: 'Waiting for approval',
   negotiating: 'Starting stream',
   live: 'Live',
   paused: 'Paused',
@@ -57,6 +59,8 @@ function describe(phase: Phase, share?: ShareState): { title: string; detail?: s
         detail: share?.detail ? `Last share ended: ${share.detail}` : undefined,
         busy: true,
       };
+    case 'admission':
+      return { title: 'Waiting for viewing permission', detail: 'Compare the ID above with the host. No screen frames are being sent.', busy: false };
     case 'negotiating':
       return { title: 'Starting the stream…', detail: share?.title, busy: true };
     case 'paused':
@@ -73,6 +77,9 @@ function describe(phase: Phase, share?: ShareState): { title: string; detail?: s
 let retryCountdown: number | undefined;
 
 function renderPhase(phase: Phase, info: { share?: ShareState; error?: UiError; retryInMs?: number }): void {
+  if (phase === 'offline' || phase === 'idle' || phase === 'reconnecting') {
+    video.srcObject = audio.srcObject = null;
+  }
   const viewerId=session.viewerId; $('viewer-id').textContent=viewerId?'ID: '+viewerId:'';
   statusPill.dataset.phase = phase;
   statusText.textContent = PHASE_TEXT[phase];
@@ -127,10 +134,15 @@ const session = new ViewerSession({
       .catch(() => (btnAudio.hidden = false)); // autoplay with sound blocked until a click
   },
   meta(msg: MetaMessage) {
+    if (msg.t === 'trustHello') void device.connected(msg);
+    else if (msg.t === 'trustChallenge') void device.challenge(msg);
+    else if (msg.t === 'trustState') device.state(msg);
+    else if (msg.t === 'control') device.controlStatus(msg.you);
     if (msg.t === 'info') encoderInfo = `${msg.encoder} @ ${msg.fps} fps`;
     control.onMeta(msg);
   },
   metaChannel(open) {
+    if (!open) device.reset();
     control.onChannel(open);
   },
 });
@@ -139,7 +151,13 @@ const view = new ViewZoom({
   active: () => !control.touchForwarding,
   tap: () => toggleControls(),
 });
-const control = new RemoteControl((req) => session.sendMeta(req), view);
+const device = new DeviceTrust(req => session.sendMeta(req), () => session.viewerId ?? '',
+  () => session.peerConnection?.localDescription?.sdp ?? '', () => session.retry());
+const control = new RemoteControl((req) => {
+  if (req.t === 'controlRequest') device.controlRequest();
+  if (req.t === 'controlCancel' || req.t === 'controlRelease') device.cancelControl();
+  return session.sendMeta(req);
+}, view);
 
 // ---- per-frame callback: liveness + latency correlation ----
 function onFrame(_now: number, meta: VideoFrameCallbackMetadata): void {

@@ -14,6 +14,9 @@ from urllib.parse import urlsplit
 import aiohttp
 from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration, RTCIceServer, RTCRtpSender
 from aiortc.contrib.media import MediaRelay
+from aiortc.mediastreams import MediaStreamTrack, MediaStreamError
+from trusted import TrustBook, origin_from_url
+from trust_access import TrustedAccess
 from aiortc.sdp import candidate_from_sdp
 from portal import Portal
 from capture import Capture
@@ -21,8 +24,28 @@ from consent import Grants, translate
 from exchange import Exchange, LABEL, MAX_PEERS, FILE_LIMIT, TEXT_LIMIT, read_local, save_new
 
 
+class GatedTrack(MediaStreamTrack):
+    kind = 'video'
+
+    def __init__(self, source, permitted):
+        super().__init__()
+        self.source, self.permitted = source, permitted
+
+    async def recv(self):
+        if not self.permitted():
+            raise MediaStreamError
+        frame = await self.source.recv()
+        if not self.permitted():
+            raise MediaStreamError
+        return frame
+
+    def stop(self):
+        self.source.stop()
+        super().stop()
+
+
 class Host:
-    def __init__(self,portal,track,ws, *, exchange_mode=False):
+    def __init__(self,portal,track,ws, *, exchange_mode=False, trust_book=None):
         self.portal,self.track,self.ws=portal,track,ws
         self.grants=Grants();self.known={};self.pcs={};self.channels={};self.names={}
         self.relay=MediaRelay();self.ice=[];self.held=set();self.lock=asyncio.Lock()
@@ -32,10 +55,37 @@ class Host:
         # A controller may reach the terminal on the shared monitor. Modes are
         # fixed for the lifetime of a portal session, not switchable via a command.
         self._exchange_mode=exchange_mode
+        self.senders, self.subscriptions = {}, {}
+        self.trust = TrustedAccess(self, trust_book) if trust_book else None
+
+    @property
+    def sharing(self):
+        return not self.stop.is_set() and not self.portal.dead.is_set()
+
+    def can_view(self, p):
+        return self.sharing and (self.known.get(p, False) or bool(self.trust and self.trust.valid_view(p)))
+
+    def can_input(self, p, generation):
+        return (self.input_allowed and self.can_view(p) and self.grants.accepts(p, generation)
+                and (not self.trust or self.trust.permits_input(p)))
+
+    def attach_video(self, p):
+        sender = self.senders.get(p)
+        if sender and p not in self.subscriptions and self.can_view(p):
+            source = self.relay.subscribe(self.track, buffered=False)
+            track = GatedTrack(source, lambda: self.can_view(p) and self.subscriptions.get(p) is track)
+            self.subscriptions[p] = track
+            sender.replaceTrack(track)
+
+    def detach_video(self, p):
+        if sender := self.senders.get(p):
+            sender.replaceTrack(None)
+        if track := self.subscriptions.pop(p, None):
+            track.stop()
 
     @property
     def input_allowed(self):
-        return not self._exchange_mode and self.portal.controls
+        return self.sharing and not self._exchange_mode and self.portal.controls
 
     def task(self,coro):
         task=asyncio.create_task(coro);self.jobs.add(task)
@@ -53,7 +103,7 @@ class Host:
     def status(self,notices=None):
         for p in list(self.channels):
             role='controller' if p==self.grants.owner else ('pending' if p in self.grants.pending else 'none')
-            o=dict(t='control',available=self.input_allowed,you=role,grant=self.grants.generation,paused=False,keyEnabled=False)
+            o=dict(t='control',available=self.input_allowed and self.can_view(p),you=role,grant=self.grants.generation,paused=False,keyEnabled=False)
             if self.grants.owner:o['controller']=self.names.get(self.grants.owner,self.grants.owner)
             if notices and p in notices:o['notice']=notices[p]
             self.send(p,o)
@@ -67,29 +117,38 @@ class Host:
     async def disconnect(self,p,forget=False):
         self.epoch[p]=self.epoch.get(p,0)+1
         owner=self.grants.owner==p
+        self.detach_video(p)
+        self.senders.pop(p,None)
+        if self.trust:self.trust.clear(p)
         self.grants.leave(p)
         self.close_exchange(p)
-        if owner:await self.release_keys()
         self.channels.pop(p,None)
         pc=self.pcs.pop(p,None)
-        if pc:await pc.close()
         if forget:self.known.pop(p,None);self.names.pop(p,None)
+        if owner:await self.release_keys()
+        if pc:await pc.close()
         self.status()
 
     async def offer(self,p):
+        expected = self.epoch.get(p, 0)+1
         await self.disconnect(p)
-        if not self.known.get(p) or self.stop.is_set():return
+        if self.epoch.get(p) != expected:return
+        if p not in self.known or not (self.known[p] or self.trust) or not self.sharing:return
         epoch=self.epoch[p]
         pc=RTCPeerConnection(configuration=RTCConfiguration(iceServers=self.ice));self.pcs[p]=pc
-        track=self.relay.subscribe(self.track,buffered=False)
-        sender=pc.addTrack(track)
+        # In trusted mode an unadmitted peer negotiates a data-only lobby: the
+        # video m-line is reserved, but the sender has NO capture source.
+        tr=pc.addTransceiver('video', direction='sendonly')
+        self.senders[p]=tr.sender
+        self.attach_video(p)
         caps=RTCRtpSender.getCapabilities('video').codecs
-        tr=next(t for t in pc.getTransceivers() if t.sender is sender)
         tr.setCodecPreferences(sorted(caps,key=lambda c:c.mimeType.lower()!='video/h264'))
         ch=pc.createDataChannel('meta',ordered=True);self.channels[p]=ch
         @ch.on('open')
         def opened():
-            if self.pcs.get(p) is pc:self.status()
+            if self.pcs.get(p) is pc:
+                if self.trust:self.trust.opened(p,pc)
+                self.status()
         @ch.on('message')
         def message(raw):
             if self.pcs.get(p) is not pc or not isinstance(raw,str) or len(raw)>4096:return
@@ -97,27 +156,36 @@ class Host:
             except ValueError:return
             if not isinstance(m,dict):return
             kind=m.get('t')
-            if kind=='ping':
+            if kind in ('trustStart','trustProof') and self.trust:
+                self.trust.message(p,m)
+            elif kind=='ping':
                 if type(m.get('id')) is int and type(m.get('c')) in (float,int):
                     self.send(p,dict(t='pong',id=m['id'],c=m['c'],serverUs=time.time_ns()//1000))
             elif kind=='hello':
                 name=m.get('name')
                 if isinstance(name,str):self.names[p]=''.join(c for c in name if c.isprintable())[:32]
-            elif kind=='controlRequest' and self.input_allowed:
+            elif kind=='controlRequest' and self.input_allowed and self.can_view(p):
                 if p not in self.grants.pending and self.grants.request(p):
                     print('Control request from',p,repr(self.names.get(p,'')),'— type approve',p,'or deny',p,flush=True)
+                    if self.trust:self.trust.control_request(p)
                 self.status()
-            elif kind=='controlCancel':
+            elif kind=='controlCancel' and self.grants.owner!=p:
+                if self.trust:self.trust.release(p)
                 self.grants.pending.pop(p,None);self.status()
             elif kind=='controlRelease' and self.grants.owner==p:
+                if self.trust:self.trust.release(p)
                 self.grants.revoke();self.task(self.release_keys());self.status()
-            elif kind=='input' and self.input_allowed and self.grants.accepts(p,m.get('g')):
+            elif kind=='input' and self.can_input(p,m.get('g')):
                 try:self.queue.put_nowait((p,m['g'],m.get('e')))
                 except asyncio.QueueFull:
+                    if self.trust:self.trust.release(p,block=True)
                     self.grants.revoke();self.task(self.release_keys());self.status({p:dict(kind='revoked')})
         @ch.on('close')
         def channel_closed():
             if self.channels.get(p) is ch:
+                if self.trust:
+                    self.trust.clear(p)
+                    if not self.known.get(p):self.detach_video(p)
                 self.close_exchange(p)
                 owned=self.grants.owner==p;self.grants.leave(p)
                 if owned:self.task(self.release_keys())
@@ -136,12 +204,12 @@ class Host:
     async def consume(self):
         while True:
             p,g,e=await self.queue.get()
-            if not self.grants.accepts(p,g) or not self.input_allowed or not isinstance(e,dict):continue
+            if not self.can_input(p,g) or not isinstance(e,dict):continue
             if e.get('k')=='releaseAll':
                 await self.release_keys();continue
             async with self.lock:
                 for event in translate(e,self.portal.node,self.portal.size):
-                    if not self.grants.accepts(p,g):break
+                    if not self.can_input(p,g):break
                     member,sig,*args=event
                     if member in ('NotifyKeyboardKeysym','NotifyKeyboardKeycode','NotifyPointerButton'):
                         token=(member,sig,args[0])
@@ -166,9 +234,9 @@ class Host:
             if not isinstance(p,str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,80}',p):continue
             pc=self.pcs.get(p)
             if kind=='viewerWantsOffer':
-                if self.known.get(p):self.task(self.offer(p))
-                elif p not in self.known:
+                if p not in self.known:
                     self.known[p]=False;print('Viewer',p,'waiting. Type: view',p,flush=True)
+                if self.known[p] or self.trust:self.task(self.offer(p))
             elif kind=='viewerLeft':await self.disconnect(p,True)
             elif pc and kind=='answer' and pc.signalingState=='have-local-offer':
                 try:await pc.setRemoteDescription(RTCSessionDescription(sdp=m['sdp'],type='answer'))
@@ -200,7 +268,7 @@ class Host:
             meta = self.channels.get(p)
             if current:
                 notice('Already enabled.')
-            elif not pc or pc.connectionState != 'connected' or not meta or meta.readyState != 'open':
+            elif not self.can_view(p) or not pc or pc.connectionState != 'connected' or not meta or meta.readyState != 'open':
                 notice('Admit the viewer and wait for it to connect first.')
             elif len(self.exchange) >= MAX_PEERS:
                 notice(f'At most {MAX_PEERS} viewers may have exchange enabled at once.')
@@ -263,7 +331,8 @@ class Host:
             'Commands: list, view ID, approve ID, deny ID, revoke, drop ID, stop.\n'
             'Exchange: exchange-on ID, exchange-off ID, send-file ID PATH, send-text ID UTF8_PATH,\n'
             '          accept ID OFFER_ID, cancel ID, save ID OFFER_ID NEW_PATH, discard ID OFFER_ID.\n'
-            'Quote paths containing spaces. Ctrl+C always stops.'
+            'Trusted mode: trusted, trust ID view|control FULL_FINGERPRINT, untrust FULL_FINGERPRINT.\n'
+            'Pair only in a fresh no-control session. Quote paths containing spaces. Ctrl+C always stops.'
         )
         print('SHARING. Type help for commands. Ctrl+C always stops.', flush=True)
         try:
@@ -289,23 +358,38 @@ class Host:
                     except (OSError, ValueError):
                         print('Local file operation failed. Check the chosen path, permissions and size.', flush=True)
                     continue
+                if cmd in ('trusted','trust','untrust'):
+                    if self.trust:
+                        try:await self.trust.command(cmd,parts[1:])
+                        except ValueError as err:print(str(err),flush=True)
+                    else:print('Trusted viewers disabled for this share.',flush=True)
+                    continue
                 if cmd=='stop':return
                 if cmd=='list':print(self.known,'controller:',self.grants.owner,'exchange:',list(self.exchange),flush=True)
-                elif cmd=='view' and p in self.known and not self.known[p]:self.known[p]=True;self.task(self.offer(p))
-                elif cmd=='approve' and p in self.channels and self.input_allowed:
+                elif cmd=='view' and p in self.known and not self.known[p]:
+                    self.known[p]=True
+                    if self.trust and p in self.senders:
+                        self.attach_video(p);self.trust.state(p,'manual');self.status()
+                    else:self.task(self.offer(p))
+                elif cmd=='approve' and p in self.channels and self.input_allowed and self.can_view(p):
                     if self.grants.owner is not None:print('Revoke the existing controller first.',flush=True);continue
                     await self.release_keys()
                     if self.grants.approve(p):self.status({p:dict(kind='granted')});print('Controller:',p,flush=True)
                 elif cmd=='deny' and p in self.grants.pending:
+                    if self.trust:self.trust.release(p,block=True)
                     self.grants.deny(p);self.status({p:dict(kind='denied',retryAfterMs=3000)})
                 elif cmd=='revoke':
-                    prev=self.grants.owner;self.grants.revoke();await self.release_keys();self.status({prev:dict(kind='revoked')})
+                    prev=self.grants.owner
+                    if self.trust:self.trust.release(prev,block=True)
+                    self.grants.revoke();await self.release_keys();self.status({prev:dict(kind='revoked')})
                 elif cmd=='drop' and p in self.known:await self.disconnect(p,True)
         finally:transport.close()
 
     async def tick(self):
         while True:
-            await asyncio.sleep(1);before=set(self.grants.pending);self.grants.prune()
+            await asyncio.sleep(1)
+            if self.trust:await self.trust.tick()
+            before=set(self.grants.pending);self.grants.prune()
             expired=before-set(self.grants.pending)
             if expired:self.status({p:dict(kind='expired') for p in expired})
 
@@ -328,23 +412,32 @@ async def run(args):
         raise SystemExit('Use wss://server/ws (or ws://127.0.0.1:port/ws) without credentials in the URL.')
     if not sys.stdin.isatty():raise SystemExit('Foreground interactive terminal required; no unattended mode.')
     token=os.environ.get('SS_PUBLISHER_TOKEN') or getpass.getpass('Publisher token (blank for local development): ')
-    portal=Portal();track=None
+    portal=Portal();track=None;book=None
     try:
-        await portal.connect();await portal.start(args.allow_control)
+        if args.trusted_viewers:
+            if not token:raise SystemExit('Trusted viewers require publisher authentication.')
+            try:book=TrustBook(args.trusted_viewers, origin_from_url(args.url))
+            except (OSError,ValueError) as e:raise SystemExit(str(e)) from e
+        await portal.connect()
+        if book:await portal.watch_lock()
+        await portal.start(args.allow_control)
+        if portal.dead.is_set():raise SystemExit('Desktop locked or portal session ended.')
         track=Capture(portal)
         print('System input permission:', 'available, still needs per-viewer approval' if portal.controls else 'OFF',flush=True)
         print('Terminal exchange:', 'OFF in control mode' if args.allow_control else 'available, still needs per-viewer and per-offer approval', flush=True)
         async with aiohttp.ClientSession() as client:
             async with client.ws_connect(args.url,params={'role':'publisher','token':token},heartbeat=20,max_msg_size=1024*1024) as ws:
-                await Host(portal,track,ws,exchange_mode=not args.allow_control).run()
+                await Host(portal,track,ws,exchange_mode=not args.allow_control,trust_book=book).run()
     finally:
         if track:track.stop()
         await portal.close()
+        if book:book.close()
 
 
 if __name__=='__main__':
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--url',default='ws://127.0.0.1:7800/ws')
+    ap.add_argument('--trusted-viewers',metavar='PRIVATE_DIR',help='Opt in to paired browser devices; requires trusted HTTPS/WSS, a publisher token and a working desktop lock monitor')
     ap.add_argument('--allow-control',action='store_true',help='Request keyboard and pointer in the monitor portal picker; turns off terminal exchange for the session')
     try:asyncio.run(run(ap.parse_args()))
     except KeyboardInterrupt:pass

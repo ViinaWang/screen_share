@@ -53,7 +53,7 @@ class Grants:
         self.denied={p:t for p,t in self.denied.items() if t>now}
     def approve(self,peer):
         self.prune()
-        if peer not in self.pending:return False
+        if self.owner is not None or peer not in self.pending:return False
         self.pending.pop(peer);self.owner=peer;self.generation+=1;return True
     def revoke(self):
         self.owner=None;self.generation+=1

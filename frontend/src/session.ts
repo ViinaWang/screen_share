@@ -8,6 +8,7 @@ export type Phase =
   | 'connecting' // connecting to the signaling server
   | 'offline' // no sharer connected to the server
   | 'idle' // sharer connected, nothing shared
+  | 'admission' // connected to the native host's no-media lobby
   | 'negotiating' // offer/answer + ICE/DTLS in progress
   | 'live' // frames are being rendered
   | 'paused' // sharer paused (e.g. window minimized)
@@ -72,6 +73,7 @@ export class ViewerSession {
   private pingTimer?: number;
   private iceFailures = 0;
   private baselineOnly=false;
+  private waitingForAdmission=false;
   viewerId?: string;
 
   constructor(
@@ -135,7 +137,7 @@ export class ViewerSession {
       case 'paused':
         return 'paused';
       default:
-        return this.framesSinceOffer > 0 && this.pc ? 'live' : 'negotiating';
+        return this.waitingForAdmission ? 'admission' : this.framesSinceOffer > 0 && this.pc ? 'live' : 'negotiating';
     }
   }
 
@@ -219,19 +221,29 @@ export class ViewerSession {
       if (e.channel.label !== META_CHANNEL_LABEL) return;
       this.meta = e.channel;
       e.channel.onmessage = (m) => {
+        if (this.pc !== pc || this.meta !== e.channel) return;
         const recv = wallNow();
         try {
           const msg = JSON.parse(typeof m.data === 'string' ? m.data : new TextDecoder().decode(m.data)) as MetaMessage;
+          if ((msg.t === 'trustHello' || msg.t === 'trustState') && typeof msg.waiting === 'boolean') {
+            const before = this.waitingForAdmission;
+            this.waitingForAdmission = msg.waiting;
+            if (before && !msg.waiting) this.lastFrameAt = performance.now();
+            if (before !== msg.waiting) this.setPhase(this.phaseForShare());
+          }
           this.latency.onMeta(msg, recv);
           this.ev.meta(msg);
         } catch {
           /* ignore */
         }
       };
-      e.channel.onopen = () => {
-        this.startClockSync();
-        this.ev.metaChannel(true);
+      let opened = false;
+      const open = () => {
+        if (opened || this.pc !== pc) return;
+        opened = true; this.startClockSync(); this.ev.metaChannel(true);
       };
+      e.channel.onopen = open;
+      if (e.channel.readyState === 'open') open();
     };
     pc.onicecandidate = (e) => {
       if (e.candidate && e.candidate.candidate) {
@@ -366,6 +378,7 @@ export class ViewerSession {
   }
 
   private closePc(): void {
+    this.waitingForAdmission = false;
     clearTimeout(this.connectTimer);
     clearTimeout(this.disconnectTimer);
     clearInterval(this.pingTimer);
