@@ -126,3 +126,57 @@ jobs:
           path: |
             target/release/screen-share.exe
             target/release/screen-share-signal.exe
+
+  publish-preview:
+    name: Publish CI preview
+    needs: [portal-host, viewer, signaling, windows]
+    if: >-
+      github.repository == 'ViinaWang/screen_share' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/trial/hyprland-capabilities'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+          path: input/windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x64-signal
+          path: input/linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: wayland-host
+          path: input/linux/linux_host
+      - name: Package exact CI outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s input/windows/screen-share.exe
+          test -s input/windows/screen-share-signal.exe
+          test -s input/linux/screen-share-signal
+          test -s input/linux/linux_host/publisher.py
+          find input/linux/linux_host -maxdepth 1 -type f -name 'test_*.py' -delete
+          chmod +x input/linux/screen-share-signal
+          root="$PWD"
+          mkdir release
+          (cd input/windows && zip -q "$root/release/screen-share-windows-x64.zip" screen-share.exe screen-share-signal.exe)
+          tar -C input/linux -czf release/screen-share-linux-x64-wayland-preview.tar.gz screen-share-signal linux_host
+          (cd release && sha256sum *.zip *.tar.gz > SHA256SUMS.txt)
+      - name: Upload and publish prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="hyprland-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          printf 'Preview of trial/hyprland-capabilities at %s. This is not a stable release.\n\nCI: %s/%s/actions/runs/%s\n' \
+            "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > release-notes.md
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --draft --prerelease --latest=false --title "Hyprland CI preview ${GITHUB_RUN_NUMBER} (attempt ${GITHUB_RUN_ATTEMPT})" \
+            --notes-file release-notes.md \
+            release/screen-share-windows-x64.zip release/screen-share-linux-x64-wayland-preview.tar.gz release/SHA256SUMS.txt
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
