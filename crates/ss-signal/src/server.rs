@@ -48,6 +48,10 @@ pub struct ServerHandle {
 }
 
 impl ServerHandle {
+    /// Whether the listener task has unexpectedly ended (for supervised embedded sessions).
+    pub fn is_finished(&self) -> bool { self.task.is_finished() }
+
+
     /// Foreground standalone service: do not keep the PID alive after a listener failure.
     pub async fn until_ctrl_c(mut self) -> anyhow::Result<()> {
         tokio::select! {

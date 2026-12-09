@@ -6,6 +6,7 @@ use qrcode::{Color, QrCode};
 /// Quiet zone in modules: narrow on screen, the full 4 of the spec in saved images (which may be
 /// re-photographed or cropped).
 const QUIET_SCREEN: usize = 2;
+#[cfg(any(windows, test))]
 const QUIET_IMAGE: usize = 4;
 
 /// Dark/light modules including the quiet zone, row by row, and the side length.
@@ -39,6 +40,7 @@ pub fn render(text: &str, module_px: f32) -> AnyElement {
 }
 
 /// The QR code as an 8-bit grayscale PNG, `module_px` pixels per module.
+#[cfg(any(windows, test))]
 pub fn png(text: &str, module_px: usize) -> Option<Vec<u8>> {
     let (dark, n) = modules(text, QUIET_IMAGE)?;
     let side = n * module_px;

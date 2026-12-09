@@ -15,7 +15,6 @@ native-hevc = ["ss-core/native-hevc"]
 
 [dependencies]
 gpui-kit = "=0.7.1"
-ss-core.workspace = true
 ss-protocol.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
@@ -24,12 +23,18 @@ tracing-subscriber.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-raw-window-handle = "0.6"
 qrcode = { version = "0.14", default-features = false }
 getrandom = "0.3"
 png = "0.18"
 
-[dependencies.windows]
+[target.'cfg(target_os = "linux")'.dependencies]
+ss-signal = { workspace = true, features = ["bundle-viewer"] }
+
+[target.'cfg(windows)'.dependencies]
+ss-core.workspace = true
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies.windows]
 workspace = true
 features = [
   "Win32_Foundation",

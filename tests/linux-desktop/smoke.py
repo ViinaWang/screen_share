@@ -1,0 +1,451 @@
+"""Installed-package graphical acceptance. All input and captured pixels belong to private Sway."""
+import csv
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import shlex
+import configparser
+import subprocess as sp
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+from gi.repository import Gio
+from PIL import Image, ImageOps
+from pointer import keep_pointer
+
+
+PORT = 7800
+SIZE = (1440, 960)
+
+
+def wait(label, fn, seconds=18):
+    deadline = time.monotonic() + seconds
+    while True:
+        value = fn()
+        if value:
+            return value
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Timed out: {label}")
+        time.sleep(.12)
+
+
+def run(*cmd, **kw):
+    return sp.run(cmd, check=True, timeout=kw.pop("timeout", 12), capture_output=True, **kw).stdout
+
+
+def pid_alive(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].strip().split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def children(pid):
+    kids = set()
+    for thread in Path(f"/proc/{pid}/task").glob("*/children"):
+        try:
+            kids.update(map(int, thread.read_text().split()))
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+    return kids.union(*(children(k) for k in kids))
+
+
+def listeners():
+    found = []
+    for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+        if table.exists():
+            for line in table.read_text().splitlines()[1:]:
+                fields = line.split()
+                addr, port = fields[1].split(":")
+                if fields[3] == "0A" and int(port, 16) == PORT:
+                    found.append(addr)
+    return found
+
+
+def words(img):
+    """Read real pixels. Scale small GPUI labels; map Tesseract boxes back to seat coordinates."""
+    grey = ImageOps.grayscale(img)
+    # Uniformly invert only a dark background. Tesseract can handle light/dark mixed controls.
+    if grey.resize((1, 1)).getpixel((0, 0)) < 128:
+        grey = ImageOps.invert(grey)
+    grey = ImageOps.autocontrast(grey, cutoff=0).resize((grey.width * 2, grey.height * 2),
+                                                        Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    grey.save(buf, format="PNG")
+    tsv = run("tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11", "tsv",
+              input=buf.getvalue(), timeout=25).decode("utf-8", errors="replace")
+    found = []
+    for r in csv.DictReader(tsv.splitlines(), delimiter="\t", quoting=csv.QUOTE_NONE):
+        if r.get("level") != "5" or not r.get("text"):
+            continue
+        text = re.sub(r"[^a-z0-9]", "", r["text"].lower())
+        if text:
+            x, y, w, h = (int(r[k]) / 2 for k in ("left", "top", "width", "height"))
+            found.append((text, x, y, x + w, y + h))
+    return found
+
+
+def label(rows, phrase, region=None):
+    tokens = phrase.lower().split()
+    for pos in range(len(rows) - len(tokens) + 1):
+        group = rows[pos:pos + len(tokens)]
+        if [w[0] for w in group] != tokens:
+            continue
+        x0, y0 = min(w[1] for w in group), min(w[2] for w in group)
+        x1, y1 = max(w[3] for w in group), max(w[4] for w in group)
+        cx, cy = (x0+x1)/2, (y0+y1)/2
+        # Do not click a copy of this phrase in an explanatory paragraph on another line.
+        if y1-y0 <= max(w[4]-w[2] for w in group)*1.9 and (
+                not region or region[0] <= cx < region[2] and region[1] <= cy < region[3]):
+            return round(cx), round(cy)
+    return None
+
+
+class Smoke:
+    def __init__(self, out, desktop, app):
+        self.out = out
+        self.desktop, self.app = desktop, app
+        self.runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+        self.procs = []
+        self.monitor_members = []
+        self.listener_observed = threading.Event()
+        self.stop_watch = threading.Event()
+        self.app_pid = None
+        self.owned_helpers = set()
+        self.pointer = None
+        self.markers = self.runtime / "picker-pids"
+
+    def log(self, s):
+        with (self.out / "steps.log").open("a") as fp:
+            print(s, file=fp)
+        print(s, flush=True)
+
+    def start(self, name, args):
+        with (self.out / f"{name}.log").open("ab") as log:
+            p = sp.Popen(args, stdout=log, stderr=log, stdin=sp.DEVNULL)
+        self.procs.append(p)
+        return p
+
+    def swipe(self, *args):
+        return json.loads(run("swaymsg", "-r", *args))
+
+    def tree(self):
+        def walk(n):
+            if (n.get("name") == "Screen Share" and n.get("app_id") == "screen-share"
+                    and n.get("shell") == "xdg_shell"):
+                return n
+            for c in n.get("nodes", []) + n.get("floating_nodes", []):
+                result = walk(c)
+                if result:
+                    return result
+        return walk(self.swipe("-t", "get_tree"))
+
+    def shot(self, name):
+        path = self.out / (name + ".png")
+        run("grim", "-o", "HEADLESS-1", str(path))
+        return path
+
+    def see(self, name, phrase, region=None, seconds=26):
+        def probe():
+            file = self.shot(name)
+            with Image.open(file) as im:
+                if region:
+                    x, y, right, bottom = map(int, region)
+                    w = [(t, a+x, b+y, c+x, d+y) for t, a, b, c, d in words(im.crop((x, y, right, bottom)))]
+                else:
+                    w = words(im)
+            (self.out / f"{name}.txt").write_text(" ".join(row[0] for row in w) + "\n")
+            return label(w, phrase, region)
+        return wait("visible '" + phrase + "'", probe, seconds)
+
+    def click(self, xy):
+        # This is a fresh private seat on a single synthetic output, never an external host.
+        x, y = xy
+        reply = self.swipe(f"seat seat0 cursor set {x} {y}")
+        assert reply[0]["success"]
+        run("wlrctl", "pointer", "move", "1", "0")  # dispatch enter at the warped position
+        run("wlrctl", "pointer", "click")
+        time.sleep(.18)
+
+    def setup(self):
+        if (os.geteuid() == 0 or "DISPLAY" in os.environ or "WAYLAND_DISPLAY" in os.environ
+                or "SWAYSOCK" in os.environ or os.environ.get("WLR_BACKENDS") != "headless"
+                or not str(self.runtime).startswith("/tmp/screen-share-qa.")):
+            raise RuntimeError("Use smoke-linux-desktop.sh in a disposable, unprivileged installation")
+        for command in ("sway", "swaymsg", "grim", "wlrctl", "wtype", "slurp", "fuzzel", "wl-paste",
+                        "dbus-monitor", "dbus-update-activation-environment", "pipewire", "wireplumber",
+                        "pw-dump", "gdbus", "tesseract"):
+            if not shutil.which(command):
+                raise RuntimeError(f"Missing test dependency: {command}")
+        assert self.app.is_file() and os.access(self.app, os.X_OK)
+        entry = Gio.DesktopAppInfo.new("screen-share.desktop")
+        assert entry and Path(entry.get_filename()).samefile(self.desktop) and entry.should_show()
+        assert entry.get_name() == "Screen Share" and not entry.get_boolean("Terminal")
+        assert not listeners(), "Port 7800 is already occupied in the test environment"
+
+        # This config always uses a real, interactive slurp output picker, never chooser_type=none.
+        config = Path(os.environ["XDG_CONFIG_HOME"])
+        for sub in ("xdg-desktop-portal", "xdg-desktop-portal-wlr"):
+            (config / sub).mkdir()
+        (config / "xdg-desktop-portal/portals.conf").write_text("[preferred]\ndefault=wlr\n")
+        chooser = self.runtime / "test-picker"
+        chooser.write_text('#!/bin/sh\nprintf "%s\\n" "$$" >>"$XDG_RUNTIME_DIR/picker-pids"\n'
+                           "exec /usr/bin/slurp -f '%o' -or\n")
+        chooser.chmod(0o700)
+        (config / "xdg-desktop-portal-wlr/config").write_text(
+            f"[screencast]\nchooser_type=simple\nchooser_cmd={chooser}\nmax_fps=15\n")
+        conf = self.runtime / "sway.conf"
+        conf.write_text(f"output HEADLESS-1 mode --custom {SIZE[0]}x{SIZE[1]}@60Hz\n"
+                        "default_border none\ndefault_floating_border none\nseat seat0 fallback true\n"
+                        "xwayland disable\nfocus_follows_mouse no\nbindsym Mod1+F4 kill\n")
+        sway = self.start("sway", ["sway", "-d", "-c", str(conf)])
+        s = wait("private sway IPC", lambda: next(self.runtime.glob(f"sway-ipc.*.{sway.pid}.sock"), None))
+        os.environ["SWAYSOCK"] = str(s)
+        d = wait("private Wayland socket", lambda: next((p for p in self.runtime.glob("wayland-*")
+                                                         if p.is_socket()), None))
+        os.environ["WAYLAND_DISPLAY"] = d.name
+        outputs = self.swipe("-t", "get_outputs")
+        assert len(outputs) == 1 and outputs[0]["name"] == "HEADLESS-1" and outputs[0]["active"]
+        assert (outputs[0]["rect"]["width"], outputs[0]["rect"]["height"]) == SIZE
+        self.pointer = keep_pointer(d)
+        (self.out / "headless-output.json").write_text(json.dumps(outputs, indent=2))
+        run("dbus-update-activation-environment", "WAYLAND_DISPLAY", "SWAYSOCK", "XDG_CURRENT_DESKTOP",
+            "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "XDG_CONFIG_HOME", "XDG_DATA_DIRS")
+        self.start("keyboard", ["wtype", "-s", "480000", "-k", "Escape"])
+        self.start("pipewire", ["pipewire"])
+        wait("private PipeWire socket", lambda: (self.runtime / "pipewire-0").is_socket())
+        self.start("wireplumber", ["wireplumber"])
+        for name, dbus in (("xdg-desktop-portal-wlr", "org.freedesktop.impl.portal.desktop.wlr"),
+                           ("xdg-desktop-portal", "org.freedesktop.portal.Desktop")):
+            unit = configparser.ConfigParser(interpolation=None)
+            unit.read(f"/usr/share/dbus-1/services/{dbus}.service")
+            self.start(name, shlex.split(unit["D-BUS Service"]["Exec"]))
+        def portal_ready():
+            p = sp.run(["gdbus", "call", "--session", "--timeout", "2", "--dest",
+                        "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop",
+                        "--method", "org.freedesktop.DBus.Properties.Get",
+                        "org.freedesktop.portal.ScreenCast", "AvailableSourceTypes"], capture_output=True, timeout=5)
+            m = re.search(rb"uint32 (\d+)", p.stdout)
+            return p.returncode == 0 and m and int(m[1]) & 1
+        wait("real ScreenCast monitor support", portal_ready, 25)
+        self.begin_observation()
+
+    def begin_observation(self):
+        ready = threading.Event()
+        rules = [f"type='method_call',interface='org.freedesktop.portal.{i}'" for i in
+                 ("ScreenCast", "RemoteDesktop", "Session")]
+        monitor = sp.Popen(["stdbuf", "-oL", "dbus-monitor", "--session", *rules], stdout=sp.PIPE,
+                           stderr=sp.DEVNULL, text=True)
+        self.procs.append(monitor)
+        def trace():
+            with (self.out / "portal-methods.log").open("w", buffering=1) as log:
+                for line in monitor.stdout:
+                    if "org.freedesktop.DBus; member=NameAcquired" in line:
+                        ready.set()
+                    m = re.search(r"interface=org\.freedesktop\.portal\.(\w+); member=(\w+)", line)
+                    if line.startswith("method call ") and m:
+                        pair = ".".join(m.groups())
+                        self.monitor_members.append(pair)
+                        print(pair, file=log)  # no D-Bus payloads, tokens, or opaque session handles
+        threading.Thread(target=trace, daemon=True).start()
+        assert ready.wait(5), "D-Bus observer did not start"
+        def poll():
+            while not self.stop_watch.is_set():
+                if listeners():
+                    self.listener_observed.set()
+                self.stop_watch.wait(.04)
+        threading.Thread(target=poll, daemon=True).start()
+
+    def pick(self, i):
+        def pid():
+            if self.markers.exists():
+                lines = self.markers.read_text().splitlines()
+                if len(lines) >= i:
+                    p = int(lines[i-1])
+                    if pid_alive(p):
+                        try:
+                            if Path(f"/proc/{p}/exe").resolve().name == "slurp":
+                                return p
+                        except FileNotFoundError:
+                            pass
+        return wait(f"actual slurp picker #{i}", pid, 28)
+
+    def presses_start(self, name):
+        self.click(self.see(name, "start sharing", (0, SIZE[1]*.5, SIZE[0]*.36, SIZE[1])))
+
+    def helpers(self):
+        expected = os.fsencode(self.app.parent / "linux_host/desktop_bridge.py")
+        found = set()
+        for pid in children(self.app_pid):
+            try:
+                if expected in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00"):
+                    found.add(pid)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        self.owned_helpers.update(found)
+        return found
+
+    def video_nodes(self):
+        # Other nodes such as the dummy clock driver survive; only track this private test's video sources.
+        return {str(obj["info"]["props"].get("object.serial", obj["id"]))
+                for obj in json.loads(run("pw-dump"))
+                if obj.get("type") == "PipeWire:Interface:Node"
+                and obj.get("info", {}).get("props", {}).get("media.class", "").startswith("Video/Source")}
+
+    def no_share(self, workers, nodes=None, closed_before=None):
+        wait("listener closed + all prior capture workers exited",
+             lambda: not listeners() and not any(pid_alive(p) for p in workers), 15)
+        if nodes:
+            wait("private PipeWire source removed", lambda: not (nodes & self.video_nodes()))
+        elif closed_before is not None:
+            wait("portal session closed", lambda: self.monitor_members.count("Session.Close") > closed_before)
+
+    def exercise(self):
+        # Fuzzel's normal mode enumerates installed desktop entries. Do not pass Exec, the binary,
+        # a desktop file path, dmenu items, or a launch override to it.
+        self.start("menu", ["fuzzel", "--prompt=Applications: ", "--lines=5", "--font=DejaVu Sans:size=15"])
+        self.see("00-app-menu", "applications")
+        run("wtype", "-d", "45", "Screen Share")
+        self.see("01-menu-selection", "screen share")
+        run("wtype", "-k", "Return")
+        window = wait("installed native Screen Share toplevel", self.tree, 35)
+        self.app_pid = window["pid"]
+        assert Path(f"/proc/{self.app_pid}/exe").samefile(self.app), "Wrong application executable"
+        (self.out / "02-toplevel.json").write_text(json.dumps(
+            {k: window[k] for k in ("name", "app_id", "shell", "pid", "rect")}, indent=2))
+        self.see("02-idle", "not sharing")
+        self.see("02-sources", "choose a screen", (0, 0, SIZE[0]*.36, SIZE[1]/2))
+        # Changing source tabs alone must not launch the picker or capture/serve.
+        self.click(self.see("02-windows-tab", "windows", (0, 0, SIZE[0]*.36, SIZE[1]/2)))
+        self.see("02-window-source", "choose a window")
+        self.click(self.see("02-screens-tab", "screens", (0, 0, SIZE[0]*.36, SIZE[1]/2)))
+        self.see("02-screen-source", "choose a screen", (0, 0, SIZE[0]*.36, SIZE[1]/2))
+        assert not self.listener_observed.is_set() and not self.markers.exists()
+        assert not self.helpers() and "ScreenCast.CreateSession" not in self.monitor_members
+        self.stop_watch.set()
+        self.log("PASS: graphical application menu → installed package ELF → native xdg_shell window; idle and source selection opened neither listener nor capture.")
+
+        # wlroots on the CI image advertises only monitor capture. A window choice must not
+        # silently widen to a whole-screen grant. Retry on Screens through the same UI.
+        self.click(self.see("02-window-only-tab", "windows", (0, 0, SIZE[0]*.36, SIZE[1]/2)))
+        self.presses_start("02-start-window")
+        self.see("02-denied-window", "does not advertise window sharing")
+        self.no_share(set())
+        assert not self.markers.exists() and "ScreenCast.CreateSession" not in self.monitor_members
+        self.click(self.see("02-use-screens", "screens", (0, 0, SIZE[0]*.36, SIZE[1]/2)))
+        self.log("PASS: unavailable window mode failed closed without falling back to a monitor.")
+
+        baseline = self.video_nodes()
+        self.presses_start("03-start")
+        picker = self.pick(1)
+        self.shot("03-real-picker")
+        if listeners():
+            with urllib.request.urlopen("http://127.0.0.1:7800/api/info", timeout=4) as response:
+                assert json.load(response)["share"]["state"] == "offline"
+        workers = self.helpers()
+        assert workers
+        run("wtype", "-k", "Escape")
+        wait("declined picker exited", lambda: not pid_alive(picker))
+        self.no_share(workers)
+        self.see("04-denied-idle", "not sharing")
+        self.see("04-denied-error", "declined")
+        assert "ScreenCast.OpenPipeWireRemote" not in self.monitor_members
+        self.log("PASS: OS picker declined; visible error, no PipeWire grant, child/listener removed.")
+
+        self.presses_start("05-retry")
+        self.pick(2)
+        self.click((SIZE[0] // 2, SIZE[1] // 2))
+        self.see("06-live", "stop sharing", (0, SIZE[1]*.5, SIZE[0]*.36, SIZE[1]))
+        self.click(self.see("06-link", "copy", (SIZE[0]*.3, 0, SIZE[0], SIZE[1]/2)))
+        uri = run("wl-paste", "--no-newline", timeout=5).decode()
+        assert uri == "http://127.0.0.1:7800/", "Clipboard did not contain actual loopback viewer URL"
+        assert listeners() == ["0100007F"], "Expected exactly one IPv4 loopback listener"
+        assert "ScreenCast.OpenPipeWireRemote" in self.monitor_members
+        with urllib.request.urlopen(uri, timeout=5) as reply:
+            assert reply.status == 200 and b'id="device-dialog"' in reply.read(), "Packaged Viewer missing"
+        self.log("PASS: real picker grant → native publisher → URL copied via Wayland clipboard → packaged Viewer HTML.")
+        receiver = self.start("receiver", [sys.executable, "-B", str(Path(__file__).with_name("receiver.py")),
+                                           str(self.out)])
+        wait("viewer welcomed", lambda: (self.out / "viewer-waiting").exists())
+        admit = self.see("07-pending-viewer", "admit", (SIZE[0]*.25, 0, SIZE[0], SIZE[1]*.8))
+        time.sleep(3)  # keep the viewer waiting while the peer is actively requesting an offer
+        assert receiver.poll() is None and not (self.out / "viewer-offered").exists()
+        assert not (self.out / "received-frame.png").exists()
+        self.click(admit)
+        wait("decoded video frame after clicking Admit", lambda: (self.out / "receiver.json").exists(), 40)
+        with Image.open(self.out / "received-frame.png") as im:
+            assert label(words(im), "viewer link"), "Remote frame did not contain the desktop rendered by the app"
+        self.log("PASS: waiting viewer got no offer; admitted via desktop UI; decoded WebRTC video contained the GPUI Viewer link label.")
+        workers = self.helpers()
+        assert workers
+        nodes = self.video_nodes() - baseline
+        closed_before = self.monitor_members.count("Session.Close")
+        self.click(self.see("08-stop", "stop sharing", (0, SIZE[1]*.5, SIZE[0]*.36, SIZE[1])))
+        self.no_share(workers, nodes, closed_before)
+        self.see("09-stopped", "not sharing")
+        assert self.tree(), "Stop must not close the window"
+        # Some receivers see abrupt WS close: only the decoded frame is used to certify playback.
+        if receiver.poll() is None:
+            receiver.terminate(); receiver.wait(4)
+        self.log("PASS: Stop removed listener and worker while keeping the desktop window open.")
+
+        # Most important combined case: close an *active* share, not just an idle window.
+        self.presses_start("10-restart")
+        self.pick(3)
+        self.click((SIZE[0] // 2, SIZE[1] // 2))
+        self.see("10-live-again", "stop sharing", (0, SIZE[1]*.5, SIZE[0]*.36, SIZE[1]))
+        workers = self.helpers()
+        assert workers and listeners() == ["0100007F"] and self.tree()["focused"]
+        nodes = self.video_nodes() - baseline
+        closed_before = self.monitor_members.count("Session.Close")
+        run("wtype", "-M", "alt", "-k", "F4", "-m", "alt")  # compositor sends xdg_toplevel.close
+        wait("app exited after closing window", lambda: not pid_alive(self.app_pid), 15)
+        self.no_share(workers, nodes, closed_before)
+        assert self.tree() is None
+        assert self.monitor_members.count("ScreenCast.OpenPipeWireRemote") == 2
+        assert not any(x.startswith("RemoteDesktop.") for x in self.monitor_members)
+        self.log("PASS: closing a live window removed the app, capture worker and listener. No RemoteDesktop requests.")
+        self.log("Scope: real software-rendered private Sway, XDG portal and PipeWire; no physical screen, GPU, LAN, Hyprland, KDE, or GNOME claim.")
+
+    def close(self):
+        self.stop_watch.set()
+        # Failed assertion must not leave the program it launched running. Only touch our own ELF/PID.
+        if self.app_pid and pid_alive(self.app_pid):
+            try:
+                if Path(f"/proc/{self.app_pid}/exe").samefile(self.app):
+                    os.kill(self.app_pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        for pid in self.owned_helpers:
+            try:
+                if (pid_alive(pid) and os.fsencode(self.app.parent / "linux_host/desktop_bridge.py")
+                        in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00")):
+                    os.kill(pid, signal.SIGTERM)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        for p in reversed(self.procs):
+            if p.poll() is None:
+                p.terminate()
+        for p in reversed(self.procs):
+            try:
+                p.wait(2)
+            except sp.TimeoutExpired:
+                p.kill()
+                p.wait(2)
+        if self.pointer:
+            self.pointer.close()
+
+
+if __name__ == "__main__":
+    smoke = Smoke(*map(Path, sys.argv[1:]))
+    try:
+        smoke.setup()
+        smoke.exercise()
+    finally:
+        smoke.close()

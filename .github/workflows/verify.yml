@@ -121,6 +121,53 @@ jobs:
           path: ${{ runner.temp }}/screen-share-linux-x64-lan-rc.tar.gz
           if-no-files-found: error
 
+  linux-gpui:
+    name: Linux GPUI desktop package and installed Wayland smoke
+    runs-on: ubuntu-24.04
+    needs: viewer
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: viewer
+          path: frontend/dist
+      - name: Install GPUI and packaging build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libx11-xcb-dev binutils dpkg-dev desktop-file-utils python3
+      - name: Build and test the shared desktop app
+        run: |
+          cargo test --locked -p ss-app
+          cargo build --locked --release -p ss-app -p ss-signal --features ss-signal/bundle-viewer
+          bash scripts/package-linux-desktop.sh target/release "$RUNNER_TEMP/packages"
+          bash scripts/package-linux-desktop-user.sh "$RUNNER_TEMP"/packages/*.deb "$RUNNER_TEMP/packages"
+      - name: Install the exact package and open it under Wayland
+        run: |
+          mkdir -p "$RUNNER_TEMP/desktop-evidence"
+          docker run --rm --shm-size=512m \
+            -v "$PWD/scripts:/qa/scripts:ro" \
+            -v "$PWD/packaging/linux:/qa/packaging/linux:ro" \
+            -v "$PWD/tests/linux-desktop:/qa/tests/linux-desktop:ro" \
+            -v "$RUNNER_TEMP/packages:/pkg:ro" \
+            -v "$RUNNER_TEMP/desktop-evidence:/evidence" \
+            ubuntu:24.04 bash -c 'bash /qa/scripts/verify-linux-desktop-package.sh --disposable /pkg/screen-share_*_amd64.deb /evidence'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-x64-desktop-smoke-evidence
+          path: ${{ runner.temp }}/desktop-evidence
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64-gpui-desktop
+          path: |
+            ${{ runner.temp }}/packages/screen-share_*_amd64.deb
+            ${{ runner.temp }}/packages/screen-share_*_linux-x86_64-user.tar.gz
+          if-no-files-found: error
+
   windows:
     runs-on: windows-2025
     needs: viewer

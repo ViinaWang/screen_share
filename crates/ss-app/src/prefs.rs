@@ -1,6 +1,6 @@
 //! UI preferences and the remote-control key (kept apart from the sharing `Config`, so changing them
 //! never restarts networking), stored next to it as `screen-share.ui.json` (i.e. beside the
-//! executable).
+//! executable on Windows, under the user configuration directory on Linux).
 
 use std::path::{Path, PathBuf};
 
@@ -38,20 +38,32 @@ pub struct UiPrefs {
     pub theme: ThemeChoice,
     /// Control key (lowercase hex): a viewer presenting it gets remote control without approval
     /// while nobody controls. Changed only by the sharer ("Refresh key").
+    #[cfg(windows)]
     pub control_key: Option<String>,
     /// The window's close button hides the app to the tray instead of quitting.
+    #[cfg(windows)]
     pub close_to_tray: bool,
     /// The "still running in the tray" notification was shown once.
+    #[cfg(windows)]
     pub tray_hint_shown: bool,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
-        Self { theme: ThemeChoice::default(), control_key: None, close_to_tray: true, tray_hint_shown: false }
+        Self {
+            theme: ThemeChoice::default(),
+            #[cfg(windows)]
+            control_key: None,
+            #[cfg(windows)]
+            close_to_tray: true,
+            #[cfg(windows)]
+            tray_hint_shown: false,
+        }
     }
 }
 
 /// A new control key: 32 random bytes as lowercase hex ([`ss_protocol::CONTROL_KEY_HEX_LEN`] chars).
+#[cfg(windows)]
 pub fn new_control_key() -> anyhow::Result<String> {
     let mut b = [0u8; ss_protocol::CONTROL_KEY_HEX_LEN / 2];
     getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no system randomness: {e}"))?;
@@ -64,7 +76,10 @@ impl UiPrefs {
     }
 
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
     }
 
     pub fn save(&self, path: &Path) {

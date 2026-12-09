@@ -1,5 +1,8 @@
 # Linux native LAN host: release-candidate launcher
 
+For the desktop app, use [Screen Share for Wayland](linux-desktop.md) from your application menu.
+The following is the **terminal** option, not the desktop GUI.
+
 Use the matching Linux x64 Wayland archive. It contains the screen-share-lan launcher, the native Python host, and the Rust signaling service with the web Viewer inside. Extract the entire archive together: no extra server or manually copied token is needed. Internally these are supervised child processes, not a single native GUI binary. The old standalone/native commands still work for an external deployment.
 
 ### Try it on the sharing machine

@@ -1,0 +1,87 @@
+# Screen Share desktop for Wayland
+
+The Linux **Screen Share** application runs the same Rust GPUI window as the Windows sharer.
+Start it from the desktop application menu. The Viewer is for the *other* person; it is not the host UI.
+The app contains the matching web Viewer and HTTP(S)/WebSocket server. There is no second server
+to start: only the portal/PipeWire media worker runs outside the GUI process.
+
+## Try the installed app
+
+1. On a supported x86-64 Debian/Ubuntu system, open the release candidate's **screen-share_…_amd64.deb**
+   in your software installer. A package manager can install the same file with
+   `sudo apt install ./screen-share_…_amd64.deb`. Your logged-in Wayland session needs a working
+   PipeWire session and the matching portal backend, e.g. xdg-desktop-portal-hyprland on Hyprland.
+   Use a Wayland-capable Vulkan driver. Installing the desktop app does not start a server, change
+   firewall rules, install a certificate, or grant capture rights.
+2. Find **Screen Share** in your application menu. The left side is the source panel; status, Viewer
+   links, Viewers, Settings and Log are on the right. At startup it says **Not sharing**: there is no
+   capture and no listener yet. Choose **Screens** (default), or **Windows** for a single window.
+   Click **Start sharing**, then choose a source in your compositor's picker. Cancelling or denying the
+   request keeps the desktop private. If the compositor cannot supply windows, select Screens
+   yourself to share a monitor; the application never silently substitutes the whole screen.
+3. When the portal has granted the source and the publisher is authenticated, **Viewer links**
+   shows an address. **Copy** copies it; the QR button displays the same address. The default
+   link (`http://127.0.0.1:<port>/`) opens on the sharing computer only. This is useful for trying
+   the app before you configure LAN access.
+4. Open the link in a browser. Compare the full **Viewer ID** shown there with the ID under **Viewers**
+   in the desktop app; click **Admit** for that specific viewer. A link alone does not share the screen.
+   **Remove** immediately withdraws permission for that viewer. Returning or reconnected devices
+   must be admitted again. “Admitted” describes your decision, not network statistics or proof that
+   the browser has rendered its first frame.
+5. **Stop sharing** closes the capture session and the embedded listener. Closing the app ends
+   sharing, including if the picker is still open; the Linux host does not hide to a tray.
+   Log and status report errors. For another source, stop first, choose it, and start a new share.
+   It will never resume a previous capture, even when you reopen the app.
+
+### CachyOS / Arch and other Linux x86-64 desktops
+
+Use the **linux-x86_64-user.tar.gz** asset, not the Debian package. Extract it, open
+the `screen-share-user` directory and run `./install.sh` **once as yourself**, without sudo.
+After that launch **Screen Share** from the menu exactly as above. The installer checks the
+actual system Python, shared libraries, and media plugins. It does not add the AUR, run pip,
+install a CA, or change your compositor. `./install.sh --check` shows missing prerequisites
+without installing anything; see the included README for runtime details. A working
+Hyprland ScreenCast portal/PipeWire session is still required. `./install.sh --uninstall`
+removes the app and menu entry without deleting your settings. Real CachyOS validation is a release gate.
+
+### Watch from a second machine
+
+In **Settings**, choose **Private LAN** and enter the sharing host's exact RFC1918 address
+(e.g. `192.168.1.20`), its PEM certificate chain and matching private key. If needed, choose the
+PEM issuing CA as well; it is trusted **for this session only**. The certificate must include that
+IP as an IP subject-alternative name. The viewing computer must also already trust its issuer.
+Apply settings, then start a new share. Send the displayed **HTTPS** link, not your key. Do not
+bypass certificate warnings. There is intentionally no wildcard, public listener, transparent HTTP
+LAN fallback or automatic CA installation. Port `0` chooses a free TCP port if 7800 is occupied.
+Video uses WebRTC in addition to that signaling connection; the app does not manage your firewall.
+
+### What's the same, and what's different?
+
+| Area | Windows and Linux | Platform detail |
+| --- | --- | --- |
+| Window and navigation | The same GPUI AppView, title bar, dark/light theme, source/status layout, Viewer links, Copy, QR, Settings and Log | Wayland uses its system picker; unlike Windows the desktop app cannot enumerate other windows before you approve sharing. |
+| Start and stop | Start sharing; Stop sharing; visible error/status messages | Linux opens its listener only after an explicit start; access and the URL are cleared when capture ends. |
+| Viewing | Matching browser Viewer, no viewer-side desktop install | Linux requests one source and shows individual one-time **Admit / Remove** decisions. Audio, native hardware-codec controls and source switching within a live session are not supplied by this Linux GUI. |
+| Control, exchange and tray | Platform features are shown only when implemented | This Linux GUI is view-only; keyboard/mouse, persistent remote grants, file/clipboard exchange and hiding to tray are not active. Only the **Viewer link** is copied. The [native foreground CLI](../linux_host/README.md) still offers separately authorized file/text exchanges. |
+| Preferences | Theme choice and editable settings | Linux stores nonsecret settings in the user's XDG config directory. No capture grant or publisher credential is stored. |
+
+## Release acceptance
+
+The headless package gate must install the built archive, launch the actual menu entry in a private
+Wayland session, exercise start/cancel/link/stop/window close, and remove the package. The Python
+bridge tests pair the real authenticated Rust server/Viewer and native publisher with a synthetic
+capture source; CI also covers the Windows build. These checks do not certify a physical Hyprland
+desktop, native GPU performance, or the other machine's certificate/firewall setup.
+
+Before declaring a stable build, on a real Hyprland host and a second private LAN machine:
+
+* Open the installed desktop app, cancel the picker once, and verify the port closes. Restart and
+  grant exactly one intended source. Check the compositor's sharing indicator and a moving frame
+  on the second machine after matching its Viewer ID. Check **Remove**, another connection, and
+  a fresh **Admit**. A window share must not show any other application.
+* Use **Stop sharing** and the compositor's stop control in separate sessions; the video/port
+  and indicator should clear. Close the app once while the picker is open and again while live.
+  Reopening it must not recapture. Refusing a certificate or source must never start a fallback.
+* Confirm the app is usable at the display's actual scaling and compare the real installed GPUI
+  screens with the matching Windows build. Audio, persistent device grants and hardware codecs
+  require their own implementation/measurement; do not infer them from a rendered window.

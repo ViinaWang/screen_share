@@ -64,6 +64,38 @@ class Picker(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(p.controls)
 
 
+class WindowPicker(unittest.IsolatedAsyncioTestCase):
+    def setup_portal(self, advertises, actual):
+        p=Portal()
+        p.read_uint=AsyncMock(return_value=advertises)
+        props={} if actual is None else {'source_type':Variant('u',actual)}
+        p.request=AsyncMock(side_effect=[{'session_handle':'/session/window'}, {}, dict(streams=[(28,props)])])
+        p.call=AsyncMock(return_value=SimpleNamespace(body=[0],unix_fds=[77]))
+        return p
+
+    async def test_only_advertised_window_chooser_no_input(self):
+        p=self.setup_portal(3,2)
+        await p.start_window_checked()
+        self.assertEqual([(c.args[0],c.args[1]) for c in p.request.call_args_list],
+                         [(SC,'CreateSession'),(SC,'SelectSources'),(SC,'Start')])
+        self.assertEqual(p.request.call_args_list[1].kwargs['types'].value,2)
+        self.assertFalse(p.controls)
+
+    async def test_unavailable_never_opens_picker_or_falls_back(self):
+        for mask in (None,0,1):
+            p=self.setup_portal(mask,None)
+            with self.assertRaisesRegex(PortalUnavailable,'does not advertise'):
+                await p.start_window_checked()
+            p.request.assert_not_awaited()
+
+    async def test_rejects_wrong_or_unknown_result_before_pipewire(self):
+        for actual in (None,1,4):
+            p=self.setup_portal(3,actual)
+            with self.assertRaisesRegex(PortalUnavailable,'did not confirm'):
+                await p.start_window_checked()
+            p.call.assert_not_awaited()
+
+
 class StartupPolicy(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def fake():

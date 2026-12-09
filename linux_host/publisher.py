@@ -45,9 +45,13 @@ class GatedTrack(MediaStreamTrack):
 
 
 class Host:
-    def __init__(self,portal,track,ws, *, exchange_mode=False, trust_book=None, desktop='other', managed=False):
+    def __init__(self,portal,track,ws, *, exchange_mode=False, trust_book=None, desktop='other', managed=False, operator=None, source_label=None):
         if desktop == 'hyprland' and trust_book is not None:
             raise ValueError('Trusted viewers are unavailable on Hyprland.')
+        if operator is not None and (not managed or trust_book or exchange_mode or portal.controls):
+            raise ValueError('Desktop viewer admission requires the managed, view-only host.')
+        self.operator = operator
+        self.source_label = source_label
         self.desktop = desktop
         self.portal,self.track,self.ws=portal,track,ws
         self.grants=Grants();self.known={};self.pcs={};self.channels={};self.names={}
@@ -94,6 +98,10 @@ class Host:
 
     @property
     def native_mode(self):
+        # The GUI currently offers view admission only. Don't tell the matching
+        # browser it can enable clipboard/file exchange (the separate CLI can).
+        if self.operator is not None:
+            return 'view-only'
         if self.desktop == 'hyprland':return 'hyprland-view'
         if self.input_allowed:return 'portal-control'
         if self._exchange_mode:return 'view-exchange'
@@ -139,7 +147,10 @@ class Host:
         self.close_exchange(p)
         self.channels.pop(p,None)
         pc=self.pcs.pop(p,None)
-        if forget:self.known.pop(p,None);self.names.pop(p,None)
+        if forget:
+            existed = p in self.known
+            self.known.pop(p,None);self.names.pop(p,None)
+            if existed and self.operator and self.sharing:self.operator.peers(self)
         if owner:await self.release_keys()
         if pc:await pc.close()
         self.status()
@@ -243,9 +254,11 @@ class Host:
             if kind=='welcome':
                 if (self.trust or self.managed) and m.get('publisherAuthenticated') is not True:
                     raise RuntimeError('This session requires a matching signaling server that enforces publisher authentication.')
+                if self.operator and self.signal_ready:raise RuntimeError('Unexpected second signaling welcome.')
                 self.signal_ready=True
                 self.ice=[RTCIceServer(urls=i['urls'],username=i.get('username'),credential=i.get('credential')) for i in m.get('iceServers',[])]
-                await self.ws.send_json(dict(type='shareState',share=dict(state='live',title='Hyprland monitor' if self.desktop == 'hyprland' else 'Wayland monitor',hasAudio=False)))
+                await self.ws.send_json(dict(type='shareState',share=dict(state='live',title=self.source_label or ('Hyprland monitor' if self.desktop == 'hyprland' else 'Wayland monitor'),hasAudio=False)))
+                if self.operator:self.operator.notify('live')
                 continue
             if kind=='error':
                 if self.managed:raise RuntimeError('Signaling refused the session.')
@@ -256,7 +269,9 @@ class Host:
             pc=self.pcs.get(p)
             if kind=='viewerWantsOffer':
                 if p not in self.known:
-                    self.known[p]=False;print('Viewer',p,'waiting. Type: view',p,flush=True)
+                    self.known[p]=False
+                    if self.operator:self.operator.peers(self)
+                    else:print('Viewer',p,'waiting. Type: view',p,flush=True)
                 if self.known[p] or self.trust:self.task(self.offer(p))
             elif kind=='viewerLeft':await self.disconnect(p,True)
             elif pc and kind=='answer' and pc.signalingState=='have-local-offer':
@@ -348,6 +363,8 @@ class Host:
             print('Use help to see exchange commands.', flush=True)
 
     async def console(self):
+        if self.operator:
+            return await self.operator.decisions(self)
         reader=asyncio.StreamReader();proto=asyncio.StreamReaderProtocol(reader)
         transport,_=await asyncio.get_running_loop().connect_read_pipe(lambda:proto,sys.stdin)
         help_text = (

@@ -1,0 +1,22 @@
+Source: screen-share
+Section: net
+Priority: optional
+Maintainer: Viina White <165314806+ViinaWang@users.noreply.github.com>
+Homepage: https://github.com/ViinaWang/screen_share
+
+Package: screen-share
+Architecture: amd64
+Depends: ${shlibs:Depends},
+ ca-certificates, fontconfig, fonts-dejavu-core | fonts-liberation, hicolor-icon-theme,
+ libwayland-client0, libwayland-cursor0, libxkbcommon0, xkb-data,
+ libvulkan1, mesa-vulkan-drivers | vulkan-icd,
+ python3 (>= 3.10), python3-aiohttp, python3-aiortc, python3-av,
+ python3-cryptography, python3-dbus-next, python3-gi, python3-numpy,
+ gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0,
+ gstreamer1.0-pipewire, gstreamer1.0-plugins-base, pipewire, xdg-desktop-portal
+Suggests: xdg-desktop-portal-gnome | xdg-desktop-portal-kde | xdg-desktop-portal-hyprland | xdg-desktop-portal-wlr
+Description: Screen Share desktop host with an embedded browser viewer
+ Start the native GPUI desktop app from the application menu. A Wayland
+ session with a working ScreenCast portal backend is required for capture.
+ This package also includes the matching standalone signaling executable
+ and native publisher for advanced use. No service is installed.
