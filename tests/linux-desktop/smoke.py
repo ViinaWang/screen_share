@@ -126,9 +126,10 @@ class Smoke:
             print(s, file=fp)
         print(s, flush=True)
 
-    def start(self, name, args):
+    def start(self, name, args, *, extra_env=None):
         with (self.out / f"{name}.log").open("ab") as log:
-            p = sp.Popen(args, stdout=log, stderr=log, stdin=sp.DEVNULL)
+            p = sp.Popen(args, stdout=log, stderr=log, stdin=sp.DEVNULL,
+                         env={**os.environ, **(extra_env or {})})
         self.procs.append(p)
         return p
 
@@ -308,14 +309,53 @@ class Smoke:
 
     def exercise(self):
         # Fuzzel's normal mode enumerates installed desktop entries. Do not pass Exec, the binary,
-        # a desktop file path, dmenu items, or a launch override to it.
-        self.start("menu", ["fuzzel", "--prompt=Applications: ", "--lines=5", "--font=DejaVu Sans:size=15"])
+        # a desktop file path or dmenu items. Fuzzel 1.9.2 sends the selected program's stdio to
+        # /dev/null. Its official launch prefix lets us observe which *menu-supplied* command really
+        # executed, its own stderr, and its exit status; it cannot replace or fix a broken entry.
+        # Avoid quoting fragile checkout/evidence paths in Fuzzel's launch-prefix parser.
+        observe = self.runtime / "observe-selected.py"
+        observe.symlink_to(Path(__file__).with_name("observe_launch.py").resolve())
+        launcher = self.start("menu", ["fuzzel", "--prompt=Applications: ", "--lines=5",
+                                  "--font=DejaVu Sans:size=15",
+                                  f"--launch-prefix=/usr/bin/python3 -B {observe}"],
+                              extra_env={"SS_MENU_EVIDENCE": str(self.out), "SS_MENU_EXPECT_ELF": str(self.app),
+                                         "RUST_BACKTRACE": "1"})
         self.see("00-app-menu", "applications")
         run("wtype", "-d", "45", "Screen Share")
         self.see("01-menu-selection", "screen share")
-        run("wtype", "-k", "Return")
-        window = wait("installed native Screen Share toplevel", self.tree, 35)
-        self.app_pid = window["pid"]
+        # Do not tear down the virtual keyboard while Fuzzel is synchronously asking Sway to
+        # issue the activation token for the Return serial.
+        self.start("confirm-menu", ["wtype", "-k", "Return", "-s", "1500"])
+        marker = self.out / "02-menu-exec.json"
+        def mapped():
+            if marker.exists():
+                launch = json.loads(marker.read_text())
+                if "pid" in launch:
+                    self.app_pid = launch["pid"]
+                if launch["stage"] not in ("selected", "executed"):
+                    raise RuntimeError(f"Menu launch {launch}; see 02-gpui-stderr.log")
+            if launcher.poll() not in (None, 0):
+                raise RuntimeError(f"Fuzzel exited {launcher.returncode}; see menu.log and 02-menu-exec.json")
+            if self.app_pid:
+                node = self.tree()
+                if node and node["pid"] == self.app_pid:
+                    return node
+            return None
+        try:
+            window = wait("menu-selected package ELF mapped its native Screen Share toplevel", mapped, 40)
+            status = launcher.wait(timeout=6)
+            (self.out / "02-menu-status.json").write_text(json.dumps(
+                {"pid": launcher.pid, "status": status, "entry": self.desktop.name}))
+            assert status == 0, f"Fuzzel exited with status {status}"
+        except Exception:
+            (self.out / "02-launch-failure.json").write_text(json.dumps(
+                {"fuzzel_pid": launcher.pid, "fuzzel_status": launcher.poll(),
+                 "tree": self.swipe("-t", "get_tree")}, indent=2))
+            self.shot("02-launch-failure")
+            console = self.out / "02-gpui-stderr.log"
+            if console.exists():
+                print(console.read_text(errors="replace")[-4000:], file=sys.stderr, flush=True)
+            raise
         assert Path(f"/proc/{self.app_pid}/exe").samefile(self.app), "Wrong application executable"
         (self.out / "02-toplevel.json").write_text(json.dumps(
             {k: window[k] for k in ("name", "app_id", "shell", "pid", "rect")}, indent=2))

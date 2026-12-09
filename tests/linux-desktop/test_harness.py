@@ -1,10 +1,16 @@
 """Small logic checks; these do not claim the full integration gate passed."""
 import socket
+import os
+import json
+import shutil
+import tempfile
+import io
 import struct
 import unittest
 from unittest.mock import Mock, patch
 from pathlib import Path
 
+from observe_launch import observe, startup_stderr
 from pointer import keep_pointer
 from smoke import label
 
@@ -24,6 +30,40 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(label(text, "start sharing", (0, 700, 400, 960)), (160, 849))
         self.assertIsNone(label(text, "stop sharing"))
         self.assertIsNone(label([text[0], text[3]], "start sharing"))
+
+    def test_menu_observer_preserves_selected_command_and_observes_real_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            # Spaces in an installed archive's path must survive as one argument.
+            selected = output / "selected app"
+            selected.write_text('#!/bin/sh\necho "renderer error $XDG_ACTIVATION_TOKEN" >&2\nexit 17\n')
+            selected.chmod(0o755)
+            env = dict(os.environ, XDG_ACTIVATION_TOKEN="test-token-value",
+                       FUZZEL_DESKTOP_FILE_ID="screen-share.desktop")
+            self.assertEqual(observe([str(selected)], output, selected, env), 17)
+            result = json.loads((output / "02-menu-exec.json").read_text())
+            self.assertEqual((result["stage"], result["code"]), ("exited", 17))
+            self.assertEqual(result["command"], str(selected))
+            self.assertEqual((output / "02-gpui-stderr.log").read_text(), "renderer error [redacted]\n")
+
+    def test_menu_observer_never_substitutes_expected_for_wrong_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            expected = Path(shutil.which("true"))
+            for args in (["false"], ["true", "--anything"], ["no-such-executable-qa"]):
+                with self.subTest(args=args):
+                    env = dict(os.environ, FUZZEL_DESKTOP_FILE_ID="screen-share.desktop")
+                    self.assertNotEqual(observe(args, output, expected, env), 0)
+                    self.assertEqual(json.loads((output / "02-menu-exec.json").read_bytes())["stage"], "rejected")
+
+    def test_no_post_map_or_token_contents_in_stderr_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out, mapped = io.BytesIO(), Path(directory) / "mapped"
+            startup_stderr([b"renderer: Bearer fixture-value\n"], out, mapped, [])
+            self.assertEqual(out.getvalue(), b"renderer: Bearer [redacted]\n")
+            mapped.touch()
+            startup_stderr([b"post-map text"], out, mapped, [])
+            self.assertNotIn(b"post-map", out.getvalue())
 
     def test_private_pointer_roundtrip_with_fragmented_registry_messages(self):
         name = b"zwlr_virtual_pointer_manager_v1\0"
