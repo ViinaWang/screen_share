@@ -1,0 +1,294 @@
+name: Screen Share CI and preview
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a preview after this run passes (main only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  viewer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: pnpm/action-setup@9bbca1e9dc2902adb87e8780fe5c98796985a62d # v6.1.1
+        with:
+          package_json_file: frontend/package.json
+      - run: pnpm -C frontend install --frozen-lockfile
+      - run: pnpm -C frontend test
+      - run: pnpm -C frontend build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: verified-viewer-${{ github.run_attempt }}
+          path: frontend/dist
+          if-no-files-found: error
+          retention-days: 14
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    needs: viewer
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require a Viewer artifact from this run
+        env:
+          VIEWER_ARTIFACT_ID: ${{ needs.viewer.outputs.artifact_id }}
+        shell: bash
+        run: '[[ "$VIEWER_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.viewer.outputs.artifact_id }}
+          path: frontend/dist
+          merge-multiple: true
+          digest-mismatch: error
+      - run: cargo test --locked -p ss-protocol -p ss-signal
+      - run: cargo build --locked --release -p ss-signal
+      - name: Package and run the relocatable Linux x64 signaling server
+        shell: bash
+        run: |
+          test "$(uname -m)" = x86_64
+          stage=$(mktemp -d "$RUNNER_TEMP/signal-stage.XXXXXX")
+          verify=$(mktemp -d "$RUNNER_TEMP/signal-verify.XXXXXX")
+          strip --strip-debug -o "$stage/screen-share-signal" target/release/screen-share-signal
+          chmod 0755 "$stage/screen-share-signal"
+          archive="$RUNNER_TEMP/screen-share-linux-x64-signal.tar.gz"
+          tar -C "$stage" -czf "$archive" screen-share-signal
+          tar -C "$verify" -xzf "$archive"
+          # Do not let the smoke test pass by reading frontend/dist from the checkout.
+          dist="$GITHUB_WORKSPACE/frontend/dist"
+          mv "$dist" "$verify/dist-unavailable"
+          trap 'mv "$verify/dist-unavailable" "$dist"' EXIT
+          cd "$verify"
+          ./screen-share-signal --version
+          python3 - <<'PY'
+          from html.parser import HTMLParser
+          import json
+          import re
+          import socket
+          import subprocess
+          import time
+          from urllib.parse import urljoin
+          from urllib.request import ProxyHandler, build_opener
+
+          class Viewer(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.video = False
+                  self.assets = {}
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  self.video |= tag == 'video' and a.get('id') == 'video'
+                  if tag == 'script' and a.get('type') == 'module':
+                      ref, kind = a['src'], 'entry'
+                  elif tag == 'link' and a.get('rel') in ('modulepreload', 'stylesheet'):
+                      ref, kind = a['href'], a['rel']
+                  else:
+                      return
+                  path = urljoin('/', ref)
+                  suffix = 'css' if kind == 'stylesheet' else 'js'
+                  if not re.fullmatch(r'/assets/[A-Za-z0-9_.-]+\.' + suffix, path):
+                      raise ValueError(f'Not a bundled asset: {ref!r}')
+                  self.assets[path] = kind
+
+          with socket.socket() as probe:
+              probe.bind(('127.0.0.1', 0))
+              port = probe.getsockname()[1]
+          base = f'http://127.0.0.1:{port}'
+          client = build_opener(ProxyHandler({}))
+          def read(path, types=()):
+              with client.open(base + path, timeout=2) as response:
+                  assert response.status == 200
+                  assert not types or response.headers.get_content_type() in types, path
+                  return response.read()
+
+          process = subprocess.Popen(['./screen-share-signal', '--listen', f'127.0.0.1:{port}'])
+          try:
+              for _ in range(50):
+                  if process.poll() is not None:
+                      raise RuntimeError(f'signaling process exited with {process.returncode}')
+                  try:
+                      info = json.loads(read('/api/info'))
+                      break
+                  except OSError:
+                      time.sleep(0.1)
+              else:
+                  raise RuntimeError('signaling server did not become ready')
+              assert info['share']['state'] == 'offline'
+              assert json.loads(read('/api/time'))['serverTime'] > 0
+              viewer = Viewer()
+              viewer.feed(read('/', ('text/html',)).decode())
+              assert viewer.video and {'entry', 'stylesheet'} <= set(viewer.assets.values())
+              for path, kind in viewer.assets.items():
+                  types = ('text/css',) if kind == 'stylesheet' else ('text/javascript', 'application/javascript')
+                  assert len(read(path, types)) > (1024 if kind == 'entry' else 0), path
+              print(f'Verified loopback APIs, embedded Viewer and {len(viewer.assets)} assets from extracted Linux archive.')
+          finally:
+              process.terminate()
+              try:
+                  process.wait(timeout=5)
+              except subprocess.TimeoutExpired:
+                  process.kill()
+                  process.wait()
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: verified-linux-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/screen-share-linux-x64-signal.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    needs: viewer
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require a Viewer artifact from this run
+        env:
+          VIEWER_ARTIFACT_ID: ${{ needs.viewer.outputs.artifact_id }}
+        shell: pwsh
+        run: |
+          if ($env:VIEWER_ARTIFACT_ID -notmatch '^[1-9][0-9]*$') { throw "Missing Viewer artifact ID" }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.viewer.outputs.artifact_id }}
+          path: frontend/dist
+          merge-multiple: true
+          digest-mismatch: error
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release -p ss-app -p ss-signal
+      - name: Run signaling entry point and package Windows x64 binaries
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ARCH -ne 'X64') { throw "Expected Windows x64" }
+          $binaries = Get-Item -LiteralPath @('target/release/screen-share.exe', 'target/release/screen-share-signal.exe')
+          if ($binaries.Count -ne 2 -or ($binaries | Where-Object Length -le 0)) { throw "Missing/empty executable" }
+          & 'target/release/screen-share-signal.exe' --version
+          if ($LASTEXITCODE -ne 0) { throw "Signaling executable did not launch" }
+          Compress-Archive -LiteralPath $binaries.FullName -DestinationPath "$env:RUNNER_TEMP/screen-share-windows-x64.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: verified-windows-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/screen-share-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  publish:
+    if: >-
+      ${{ success() &&
+          github.repository == 'ViinaWang/screen_share' &&
+          github.repository_id == '1416525004' &&
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' ||
+            (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
+    needs: [viewer, linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # No checkout, no cross-run/fork queries and no execution of delivered assets.
+      - name: Require the two same-run artifact IDs
+        env:
+          LINUX_ARTIFACT_ID: ${{ needs.linux.outputs.artifact_id }}
+          WINDOWS_ARTIFACT_ID: ${{ needs.windows.outputs.artifact_id }}
+        shell: bash
+        run: |
+          [[ "$LINUX_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$WINDOWS_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$LINUX_ARTIFACT_ID" != "$WINDOWS_ARTIFACT_ID" ]]
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.linux.outputs.artifact_id }},${{ needs.windows.outputs.artifact_id }}
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Stage, verify and publish the prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
+          MANUAL_PUBLISH: ${{ inputs.publish || false }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == 'ViinaWang/screen_share' ]]
+          [[ "$GITHUB_REPOSITORY_ID" == '1416525004' && "$GITHUB_REF" == 'refs/heads/main' ]]
+          [[ "$GITHUB_EVENT_NAME" == push || ( "$GITHUB_EVENT_NAME" == workflow_dispatch && "$MANUAL_PUBLISH" == true ) ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          cd "$RUNNER_TEMP/release-assets"
+          packages=(screen-share-linux-x64-signal.tar.gz screen-share-windows-x64.zip)
+          for file in "${packages[@]}"; do
+            [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+          done
+          sha256sum "${packages[@]}" > SHA256SUMS
+          tag="ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          short=$(printf '%.8s' "$GITHUB_SHA")
+          printf 'Automatic CI preview, not a stable release.\n\nCommit: %s\nCI: %s/%s/actions/runs/%s/attempts/%s\n\nWindows x64: desktop sharer and signaling server. Linux x64: signaling server with the embedded browser Viewer only; no native Linux capture or control in this package.\n\nAsset checksums: SHA256SUMS.\n' \
+            "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/preview-notes.md"
+
+          # Atomic create-only reservation of this tag at the tested commit.
+          # A duplicate name (even an existing orphaned tag) fails. No delete or force.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --draft --prerelease --latest=false --title "CI preview $short ($GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT)" \
+            --notes-file "$RUNNER_TEMP/preview-notes.md" "${packages[@]}" SHA256SUMS
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
+            --json tagName,isDraft,isPrerelease,assets > "$RUNNER_TEMP/preview-draft.json"
+          python3 - "$RUNNER_TEMP/preview-draft.json" "$tag" "${packages[@]}" SHA256SUMS <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+
+          manifest, tag, *names = sys.argv[1:]
+          release = json.loads(Path(manifest).read_text())
+          assert release['tagName'] == tag and release['isDraft'] and release['isPrerelease']
+          expected = {}
+          for name in names:
+              with Path(name).open('rb') as file:
+                  expected[name] = (Path(name).stat().st_size, 'sha256:' + hashlib.file_digest(file, 'sha256').hexdigest())
+          uploaded = release['assets']
+          assert len(uploaded) == len(expected), 'expected exactly the archives and SHA256SUMS'
+          for asset in uploaded:
+              assert asset['state'] == 'uploaded', 'incomplete release asset'
+              assert expected.pop(asset['name']) == (asset['size'], asset['digest']), 'release asset mismatch'
+          assert not expected, 'missing release assets'
+          PY
+          actual=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)
+          [[ "$actual" == "$GITHUB_SHA" ]]
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft=false --prerelease --latest=false
