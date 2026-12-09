@@ -4,6 +4,8 @@ This trial uses the existing foreground Linux host and the official XDG ScreenCa
 
 ## Check and start
 
+For a matching release-candidate bundle, start with [the one-command Linux launcher](linux-lan-launcher.md). Previous trial archives (e.g. CI #15) and external deployments still use the separate commands below.
+
 From your Hyprland session, with the [native host dependencies](../linux_host/README.md) installed:
 
 ```sh

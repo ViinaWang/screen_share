@@ -1,0 +1,12 @@
+Launch Screen Share from the application menu. It opens as the logged-in
+desktop user; no terminal or root privileges are needed to share.
+
+Capture needs a running PipeWire session and the ScreenCast portal backend
+for your desktop (e.g. GNOME, KDE or Hyprland). Installing this package
+does not replace that backend, open firewall ports, register a service, add
+a certificate authority, or grant capture/input access. The system picker
+still asks which source may be shared. The desktop host is view-only.
+
+For the separate, advanced foreground CLI:
+    /usr/bin/python3 /usr/lib/screen-share/linux_host/launcher.py --help
+Removing the package does not remove your personal settings.

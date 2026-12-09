@@ -2,6 +2,8 @@
 import asyncio
 import fractions
 import time
+from arch_runtime import enable_arch_runtime
+enable_arch_runtime()
 import gi
 gi.require_version('Gst','1.0')
 gi.require_version('GstVideo','1.0')

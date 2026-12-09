@@ -3,6 +3,10 @@
 A Windows desktop app (Rust) shares a window or a whole screen, with audio. Up to 5 viewers watch in a
 browser by opening a link. They install nothing.
 
+**Linux Wayland desktop RC:** install the **Screen Share** GUI package, then launch it from the
+application menu. It uses this same GPUI host interface, the system picker, and an embedded Viewer
+and signaling server. [Linux desktop quick start and platform differences](docs/linux-desktop.md).
+
 | | Measured on the dev laptop (Intel Arc B390, 60 Hz, same machine) |
 |---|---|
 | Capture → display, hardware encoder (Quick Sync) | **p50 25 ms · p95 30 ms** |

@@ -14,7 +14,7 @@ RD = 'org.freedesktop.portal.RemoteDesktop'
 REQ = 'org.freedesktop.portal.Request'
 SESSION = 'org.freedesktop.portal.Session'
 PROPERTIES = 'org.freedesktop.DBus.Properties'
-MONITOR, EMBEDDED_CURSOR = 1, 2
+MONITOR, WINDOW, EMBEDDED_CURSOR = 1, 2, 2
 KEYBOARD, POINTER = 1, 2
 INPUT_DEVICES = KEYBOARD | POINTER
 
@@ -193,10 +193,19 @@ class Portal:
                 try: await self.call(REQ,'Close',path=path)
                 except Exception: pass
 
-    async def start(self, want_input, *, show_cursor=False):
+    async def start_window_checked(self, *, show_cursor=False):
+        # A window is a separate, explicit local source selection. Never fall
+        # back to a monitor (which could expose more than the selected window).
+        if not advertised(await self.read_uint(SC, 'AvailableSourceTypes'), WINDOW):
+            raise PortalUnavailable('This desktop portal does not advertise window sharing. Select Screens for a monitor instead.')
+        await self.start(False, show_cursor=show_cursor, source_type=WINDOW)
+
+    async def start(self, want_input, *, show_cursor=False, source_type=MONITOR):
         if self.dead.is_set():
             raise PortalUnavailable('The portal connection ended before sharing started.')
-        options = {'types': Variant('u', MONITOR), 'multiple': Variant('b', False)}
+        if source_type not in (MONITOR, WINDOW) or (want_input and source_type != MONITOR):
+            raise PortalUnavailable('Unsupported capture source for this session.')
+        options = {'types': Variant('u', source_type), 'multiple': Variant('b', False)}
         if show_cursor:
             modes = await self.read_uint(SC, 'AvailableCursorModes')
             if not advertised(modes, EMBEDDED_CURSOR):
@@ -211,14 +220,16 @@ class Portal:
         await self.request(SC,'SelectSources','oa{sv}',self.session, **options)
         result=await self.request(iface,'Start','osa{sv}',self.session,'')
         sources=result.get('streams',[])
-        if len(sources)!=1: raise RuntimeError('Select exactly one monitor')
+        if len(sources)!=1: raise RuntimeError('Select exactly one requested source')
         self.node,props=sources[0]
         props={k:v.value for k,v in props.items()}
         self.serial=props.get('pipewire-serial')
         self.size=props.get('logical_size',props.get('size'))
         dims=self.size and len(self.size)==2 and all(isinstance(x,int) and x>0 for x in self.size)
-        if props.get('source_type', MONITOR) != MONITOR:
-            raise PortalUnavailable('The portal returned a non-monitor source. This share was stopped.')
+        if (source_type == WINDOW and props.get('source_type') != WINDOW) or (source_type == MONITOR and props.get('source_type', MONITOR) != MONITOR):
+            message = ('The portal returned a non-monitor source.' if source_type == MONITOR
+                       else 'The portal did not confirm the requested window source.')
+            raise PortalUnavailable(message + ' This share was stopped.')
         self.controls = bool(want_input and (result.get('devices', 0) & INPUT_DEVICES) == INPUT_DEVICES and dims)
         reply=await self.call(SC,'OpenPipeWireRemote','oa{sv}',[self.session,{}])
         index=reply.body[0]

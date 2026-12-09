@@ -1,7 +1,7 @@
 name: Screen Share verification
 on:
   push:
-    branches: [feature/consented-wayland-viewer, feature/native-wayland-exchange, trial/trusted-viewer-reconnect, trial/hyprland-capabilities]
+    branches: [feature/consented-wayland-viewer, feature/native-wayland-exchange, trial/trusted-viewer-reconnect, trial/hyprland-capabilities, rc/linux-lan]
   pull_request:
 permissions:
   contents: read
@@ -91,6 +91,114 @@ jobs:
         with:
           name: linux-x64-signal
           path: ${{ runner.temp }}/screen-share-signal
+      - name: Verify LAN launcher with the exact signaling binary
+        shell: bash
+        env:
+          SCREEN_SHARE_TEST_SIGNAL: ${{ runner.temp }}/screen-share-signal
+        run: /usr/bin/python3 -m unittest discover -s linux_host -p test_launcher.py -v
+      - name: Build the Linux x64 LAN trial archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage=$(mktemp -d "$RUNNER_TEMP/screen-share-lan.XXXXXX")
+          mkdir -p "$stage/linux_host" "$stage/docs"
+          install -m 0755 "$RUNNER_TEMP/screen-share-signal" "$stage/screen-share-signal"
+          for file in linux_host/*.py; do
+            case "${file##*/}" in test_*) continue ;; esac
+            install -m 0644 "$file" "$stage/$file"
+          done
+          install -m 0755 linux_host/launcher.py "$stage/linux_host/launcher.py"
+          install -m 0644 linux_host/README.md "$stage/linux_host/README.md"
+          install -m 0644 docs/linux-lan-launcher.md docs/hyprland-capabilities.md "$stage/docs"
+          ln -s linux_host/launcher.py "$stage/screen-share-lan"
+          tar -C "$stage" -czf "$RUNNER_TEMP/screen-share-linux-x64-lan-rc.tar.gz" .
+          extracted=$(mktemp -d "$RUNNER_TEMP/screen-share-lan-smoke.XXXXXX")
+          tar -C "$extracted" -xzf "$RUNNER_TEMP/screen-share-linux-x64-lan-rc.tar.gz"
+          "$extracted/screen-share-lan" --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64-lan-rc
+          path: ${{ runner.temp }}/screen-share-linux-x64-lan-rc.tar.gz
+          if-no-files-found: error
+
+  linux-gpui:
+    name: Linux GPUI desktop package and installed Wayland smoke
+    runs-on: ubuntu-24.04
+    needs: viewer
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: viewer
+          path: frontend/dist
+      - name: Install GPUI and packaging build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libx11-xcb-dev binutils dpkg-dev desktop-file-utils python3
+      - name: Build and test the shared desktop app
+        run: |
+          cargo test --locked -p ss-app
+          cargo build --locked --release -p ss-app -p ss-signal --features ss-signal/bundle-viewer
+          bash scripts/package-linux-desktop.sh target/release "$RUNNER_TEMP/packages"
+          bash scripts/package-linux-desktop-user.sh "$RUNNER_TEMP"/packages/*.deb "$RUNNER_TEMP/packages"
+      - name: Install the exact package and open it under Wayland
+        run: |
+          mkdir -p "$RUNNER_TEMP/desktop-evidence"
+          docker run --rm --shm-size=512m \
+            -v "$PWD/scripts:/qa/scripts:ro" \
+            -v "$PWD/packaging/linux:/qa/packaging/linux:ro" \
+            -v "$PWD/tests/linux-desktop:/qa/tests/linux-desktop:ro" \
+            -v "$RUNNER_TEMP/packages:/pkg:ro" \
+            -v "$RUNNER_TEMP/desktop-evidence:/evidence" \
+            ubuntu:24.04 bash -c 'bash /qa/scripts/verify-linux-desktop-package.sh --disposable /pkg/screen-share_*_amd64.deb /evidence'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-x64-desktop-smoke-evidence
+          path: ${{ runner.temp }}/desktop-evidence
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64-gpui-desktop
+          path: |
+            ${{ runner.temp }}/packages/screen-share_*_amd64.deb
+            ${{ runner.temp }}/packages/screen-share_*_linux-x86_64-user.tar.gz
+          if-no-files-found: error
+
+  linux-arch-cp314:
+    name: Linux Arch x64 portable CPython 3.14
+    runs-on: ubuntu-24.04
+    needs: [linux-gpui, viewer]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: viewer
+          path: frontend/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x64-gpui-desktop
+          path: ${{ runner.temp }}/packages
+      - name: Derive offline Arch bundle from the accepted desktop package
+        run: |
+          bash scripts/package-linux-desktop-user.sh --arch-cp314 "$RUNNER_TEMP"/packages/*.deb "$RUNNER_TEMP/packages"
+      - name: Clean Arch preflight, install, import and uninstall (no desktop)
+        run: |
+          docker run --rm --platform linux/amd64 \
+            -v "$PWD/scripts:/qa/scripts:ro" \
+            -v "$PWD/tests/linux-desktop:/qa/tests/linux-desktop:ro" \
+            -v "$RUNNER_TEMP/packages:/pkg:ro" \
+            archlinux@sha256:0324bd70c1c4b19f8fbaf4e3e288445ca85fda2b511567e8696e6c395e6c6917 \
+            bash -c 'bash /qa/scripts/verify-linux-desktop-user-arch.sh /pkg/*_linux-x86_64-user-arch-cp314.tar.gz /pkg/*_linux-x86_64-user.tar.gz'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64-arch-cp314
+          path: ${{ runner.temp }}/packages/*_linux-x86_64-user-arch-cp314.tar.gz
+          if-no-files-found: error
 
   windows:
     runs-on: windows-2025

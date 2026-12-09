@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Screen Share
+GenericName=Screen sharing
+GenericName[zh_CN]=屏幕共享
+Comment=Share a screen through the system picker and a browser viewer
+Comment[zh_CN]=通过系统选择器共享屏幕，观看端仅需浏览器
+Exec=screen-share
+TryExec=screen-share
+Icon=screen-share
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=Wayland;LAN;WebRTC;screen;sharing;

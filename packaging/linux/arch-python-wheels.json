@@ -1,0 +1,30 @@
+[
+  {
+    "name": "aiortc",
+    "version": "1.17.2",
+    "filename": "aiortc-1.17.2-py3-none-any.whl",
+    "sha256": "905a300c98cd03b3f4c3996c8f00a1c0311df552a060a3caf08b87f935ecaa22",
+    "url": "https://files.pythonhosted.org/packages/ce/ce/81b222c2cac297c72baa448c51ed1e4a44c9523f4d1080e0e212c67e5eba/aiortc-1.17.2-py3-none-any.whl"
+  },
+  {
+    "name": "aioice",
+    "version": "0.15.1",
+    "filename": "aioice-0.15.1-py3-none-any.whl",
+    "sha256": "f1830fde71051f2cd91405c8a306a263be55967c65da248495380f53c56aca55",
+    "url": "https://files.pythonhosted.org/packages/af/37/66a9f0298c5e4012bc5f71ef05b541d3d33eed76999db4e78fc7507f5282/aioice-0.15.1-py3-none-any.whl"
+  },
+  {
+    "name": "pylibsrtp",
+    "version": "1.1.0",
+    "filename": "pylibsrtp-1.1.0-cp311-abi3-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl",
+    "sha256": "646d5433c2c6538837d203f6d3934549113814f6cfe54b57c4a1d4e030b2c2a0",
+    "url": "https://files.pythonhosted.org/packages/33/bc/61ea85fa949726b21b0019f728e66f72e5606ccfdb66b5068466cbdf2de0/pylibsrtp-1.1.0-cp311-abi3-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl"
+  },
+  {
+    "name": "google-crc32c",
+    "version": "1.9.1",
+    "filename": "google_crc32c-1.9.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    "sha256": "73278004e4fb79774b8e4e6d15146c8ae917aa463280204b5995013e80361bbe",
+    "url": "https://files.pythonhosted.org/packages/97/e1/7a142e8e1db0133b7cb0bf2d7bbfdcfba3c8af4bc7d5abf5d44e625b2dda/google_crc32c-1.9.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+  }
+]

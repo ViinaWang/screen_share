@@ -6886,6 +6886,7 @@ dependencies = [
  "serde_json",
  "ss-core",
  "ss-protocol",
+ "ss-signal",
  "tokio",
  "tracing",
  "tracing-subscriber",

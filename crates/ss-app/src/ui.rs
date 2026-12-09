@@ -1,12 +1,16 @@
 //! Main window: source picker, share controls, viewer links/QR, viewer stats, settings and log.
 
-use std::collections::{HashMap,VecDeque};
-use std::io::{Read,Write};
-use std::sync::Arc;
-use ss_protocol::exchange::{self,Action as ExchangeAction,Delivery,Kind,Offer};
-use std::net::IpAddr;
-use std::path::PathBuf;
-use std::time::Duration;
+#[cfg(windows)]
+use std::{collections::HashMap, io::{Read, Write}, net::IpAddr, sync::Arc};
+use std::{collections::VecDeque, path::PathBuf, time::Duration};
+#[cfg(windows)]
+use ss_protocol::exchange::{self, Action as ExchangeAction, Delivery, Kind, Offer};
+
+#[cfg(target_os = "linux")]
+#[path = "platform/linux_view.rs"]
+mod linux_view;
+#[cfg(target_os = "linux")]
+use linux_view::{Inputs, LinuxState, Pending};
 
 use gpui_kit::base::Selectable;
 use gpui_kit::component::button::*;
@@ -17,19 +21,21 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme, Disableable, Sizable, Theme, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ss_core::capture::{CaptureTarget, MonitorInfo, WindowInfo, list_monitors, list_windows};
-use ss_core::config::{AudioMode, HttpsMode, SignalingMode};
-use ss_core::media::SourceState;
-use ss_core::rtc::engine::{ControlCmd, EngineEvent, PeerInfo};
-use ss_core::rtc::link::LinkStatus;
-use ss_core::video::EncoderKind;
-use ss_core::{Config, SharerEvent};
+#[cfg(windows)]
+use ss_core::{
+    SharerEvent, capture::{MonitorInfo, WindowInfo, list_monitors, list_windows},
+    config::{AudioMode, HttpsMode, SignalingMode}, media::SourceState,
+    rtc::{engine::{ControlCmd, EngineEvent, PeerInfo}, link::LinkStatus}, video::EncoderKind,
+};
+use crate::platform::{CaptureTarget, Config};
+#[cfg(windows)]
 use ss_protocol::ControlRole;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::controller::{Cmd, UiEvent};
 use crate::logbuf::LogBuffer;
 use crate::prefs::{ThemeChoice, UiPrefs};
+#[cfg(windows)]
 use crate::tray::{self, Tray, TrayEvent};
 
 #[derive(Clone, PartialEq)]
@@ -39,6 +45,7 @@ enum Net {
     Failed(String),
 }
 
+#[cfg(windows)]
 struct Inputs {
     port: Entity<InputState>,
     host_ips: Entity<InputState>,
@@ -62,24 +69,33 @@ pub struct AppView {
     draft: Config,
     inputs: Inputs,
     settings_error: Option<String>,
+    #[cfg(target_os = "linux")]
+    linux: LinuxState,
 
+    #[cfg(windows)]
     source_tab: usize,
     panel_tab: usize,
+    #[cfg(windows)]
     windows: Vec<WindowInfo>,
+    #[cfg(windows)]
     monitors: Vec<MonitorInfo>,
     selected: Option<CaptureTarget>,
 
     net: Net,
+    #[cfg(windows)]
     link: Option<LinkStatus>,
     sharing: Option<String>,
     sharing_target: Option<CaptureTarget>,
     share_error: Option<String>,
     source: Option<String>,
     paused: Option<String>,
+    #[cfg(windows)]
     peers: Vec<PeerInfo>,
+    #[cfg(windows)]
     received:HashMap<String,(u64,Delivery)>,
     qr_for: Option<String>,
     /// The control-key QR is on screen (hidden by default: it must not end up in the share).
+    #[cfg(windows)]
     key_qr: bool,
     copied: Option<String>,
 
@@ -91,8 +107,10 @@ pub struct AppView {
     prefs: UiPrefs,
     prefs_path: PathBuf,
     /// Native handle of the main window (taskbar flash on control requests, hide/show).
+    #[cfg(windows)]
     hwnd: Option<isize>,
     /// Notification-area icon (`None` if it could not be created: then nothing hides to the tray).
+    #[cfg(windows)]
     tray: Option<Tray>,
 }
 
@@ -115,7 +133,9 @@ fn input(window: &mut Window, cx: &mut Context<AppView>, value: String, placehol
 impl AppView {
     pub fn new(init: AppInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let AppInit { cfg, cfg_path, cmd, mut ui_rx, logs, prefs, prefs_path } = init;
+        #[cfg(windows)]
         let ips = cfg.host_ips.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+        #[cfg(windows)]
         let inputs = Inputs {
             port: input(window, cx, cfg.port.to_string(), "7800"),
             host_ips: input(window, cx, ips, "auto (e.g. 192.168.1.10)"),
@@ -131,6 +151,11 @@ impl AppView {
             max_viewers: input(window, cx, cfg.max_viewers.to_string(), "5"),
         };
 
+        #[cfg(target_os = "linux")]
+        let inputs = Inputs::new(&cfg, window, cx);
+        #[cfg(target_os = "linux")]
+        let linux = LinuxState::new(&cfg);
+
         // UI events from the controller.
         cx.spawn(async move |this, cx| {
             while let Some(ev) = ui_rx.recv().await {
@@ -138,21 +163,33 @@ impl AppView {
                     break;
                 }
             }
+            #[cfg(target_os = "linux")]
+            let _ = this.update(cx, |v, cx| {
+                v.clear_linux_share();
+                v.net = Net::Failed("Desktop host is unavailable. Close and reopen Screen Share.".into());
+                cx.notify();
+            });
         })
         .detach();
         // Periodic refresh of the window list and log panel.
         cx.spawn(async move |this, cx| {
+            #[cfg(windows)]
             let mut n = 0u32;
             loop {
                 cx.background_executor().timer(Duration::from_millis(500)).await;
-                n += 1;
+                #[cfg(windows)]
+                { n += 1; }
                 let ok = this.update(cx, |v, cx| {
+                    #[cfg(windows)]
                     if n.is_multiple_of(6) {
                         v.refresh_sources();
                     }
                     if v.logs.generation() != v.log_gen {
                         (v.log_lines, v.log_gen) = v.logs.snapshot();
+                        #[cfg(target_os = "linux")]
+                        cx.notify();
                     }
+                    #[cfg(windows)]
                     cx.notify();
                 });
                 if ok.is_err() {
@@ -162,6 +199,7 @@ impl AppView {
         })
         .detach();
 
+        #[cfg(windows)]
         let hwnd = {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             window.window_handle().ok().and_then(|h| match h.as_raw() {
@@ -170,28 +208,40 @@ impl AppView {
             })
         };
         let _ = cmd.send(Cmd::Start(Box::new(cfg.clone())));
-        let mut v = Self {
+        let v = Self {
             cmd,
             draft: cfg.clone(),
             cfg,
             cfg_path,
             inputs,
             settings_error: None,
+            #[cfg(target_os = "linux")]
+            linux,
+            #[cfg(target_os = "linux")]
+            selected: Some(CaptureTarget::PortalMonitor),
+            #[cfg(windows)]
             source_tab: 0,
             panel_tab: 0,
+            #[cfg(windows)]
             windows: vec![],
+            #[cfg(windows)]
             monitors: vec![],
+            #[cfg(windows)]
             selected: None,
             net: Net::Starting,
+            #[cfg(windows)]
             link: None,
             sharing: None,
             sharing_target: None,
             share_error: None,
             source: None,
             paused: None,
+            #[cfg(windows)]
             peers: vec![],
+            #[cfg(windows)]
             received:HashMap::new(),
             qr_for: None,
+            #[cfg(windows)]
             key_qr: false,
             copied: None,
             logs,
@@ -200,14 +250,24 @@ impl AppView {
             events: VecDeque::new(),
             prefs,
             prefs_path,
+            #[cfg(windows)]
             hwnd,
+            #[cfg(windows)]
             tray: None,
         };
-        v.refresh_sources();
-        v.init_tray(window, cx);
+        #[cfg(windows)]
+        let v = {
+            let mut view = v;
+            view.refresh_sources();
+            view.init_tray(window, cx);
+            view
+        };
         v
     }
+}
 
+#[cfg(windows)]
+impl AppView {
     // ------------------------------------------------------------------------- tray
 
     fn init_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -315,12 +375,15 @@ impl AppView {
         tray.set_status(&tip, self.sharing.is_some());
         tray.set_menu_state(self.sharing.is_some(), self.prefs.close_to_tray);
     }
+}
 
+impl AppView {
     fn push_event(&mut self, s: impl Into<String>) {
         self.events.push_front(s.into());
         self.events.truncate(8);
     }
 
+    #[cfg(windows)]
     fn refresh_sources(&mut self) {
         self.windows = list_windows();
         self.monitors = list_monitors();
@@ -334,17 +397,34 @@ impl AppView {
     fn on_event(&mut self, ev: UiEvent, cx: &mut Context<Self>) {
         match ev {
             UiEvent::Started { urls, adapter } => {
-                self.received.clear();
-                self.push_event(format!("network ready on {adapter}"));
+                #[cfg(windows)]
+                {
+                    self.received.clear();
+                    self.push_event(format!("network ready on {adapter}"));
+                }
+                #[cfg(target_os = "linux")]
+                if urls.is_empty() {
+                    self.qr_for = None;
+                    self.copied = None;
+                }
                 self.net = Net::Running { urls, adapter };
                 // Every (re)start begins with a fresh engine: hand it the control key again.
+                #[cfg(windows)]
                 let _ = self.cmd.send(Cmd::Control(ControlCmd::SetKey(self.prefs.control_key.clone())));
             }
             UiEvent::StartFailed(e) => {
+                #[cfg(target_os = "linux")]
+                self.clear_linux_share();
                 self.push_event(format!("start failed: {e}"));
                 self.net = Net::Failed(e);
             }
             UiEvent::Sharing { title, target } => {
+                #[cfg(target_os = "linux")]
+                {
+                    // A queued live event must not reverse an explicit cancellation.
+                    if self.linux.pending == Some(Pending::Stopping) { return; }
+                    self.linux.pending = None;
+                }
                 self.sharing_target = Some(target);
                 self.share_error = None;
                 self.paused = None;
@@ -352,27 +432,54 @@ impl AppView {
                 self.sharing = Some(title);
             }
             UiEvent::ShareFailed(e) => {
+                #[cfg(target_os = "linux")]
+                self.clear_linux_share();
+                #[cfg(windows)]
                 self.push_event(format!("share failed: {e}"));
+                #[cfg(target_os = "linux")]
+                if self.share_error.as_ref() != Some(&e) {
+                    self.push_event(format!("share failed: {e}"));
+                }
                 self.share_error = Some(e);
             }
             UiEvent::Unshared { reason } => {
+                #[cfg(target_os = "linux")]
+                let (was_sharing, stopping) = (self.sharing.is_some(), self.linux.pending == Some(Pending::Stopping));
+                #[cfg(windows)]
                 self.received.clear();
+                #[cfg(target_os = "linux")]
+                self.clear_linux_share();
                 self.sharing = None;
                 self.sharing_target = None;
                 self.source = None;
                 self.paused = None;
                 if let Some(r) = reason {
+                    #[cfg(windows)]
                     self.notify_hidden("Sharing ended", &r);
+                    #[cfg(windows)]
                     self.push_event(format!("sharing ended: {r}"));
+                    #[cfg(target_os = "linux")]
+                    self.push_event(format!("{}: {r}", if was_sharing { "sharing ended" } else { "share failed" }));
                     self.share_error = Some(r);
+                } else {
+                    #[cfg(target_os = "linux")]
+                    if was_sharing { self.push_event("Sharing stopped."); } else if stopping { self.push_event("Share canceled."); }
                 }
             }
+            #[cfg(target_os = "linux")]
+            UiEvent::Peers(peers) => {
+                if self.sharing.is_some() && self.linux.pending.is_none() {
+                    self.linux.peers = peers;
+                }
+            }
+            #[cfg(windows)]
             UiEvent::Sharer(SharerEvent::Link(s)) => {
                 if let LinkStatus::Disconnected(r) = &s {
                     self.push_event(format!("signaling: {r}"));
                 }
                 self.link = Some(s);
             }
+            #[cfg(windows)]
             UiEvent::Sharer(SharerEvent::Engine(e)) => match e {
                 EngineEvent::Peers(p) => {
                     self.received.retain(|id,(lease,_)|p.iter().any(|v|&v.viewer_id==id && v.exchange_lease==*lease && v.exchange.is_some()));
@@ -403,23 +510,57 @@ impl AppView {
                 EngineEvent::Log(l) => self.push_event(l),
             },
         }
+        #[cfg(windows)]
         self.sync_tray();
         cx.notify();
     }
 
     fn start_share(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        if self.sharing.is_some() || self.linux.pending.is_some() || !matches!(self.net, Net::Running { .. }) {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if !self.settings_applied(cx) {
+            // Never bind a saved LAN scope when the visible draft was switched to Local only.
+            self.share_error = Some("Apply the settings shown below before starting a share.".into());
+            self.panel_tab = 0;
+            cx.notify();
+            return;
+        }
         if let Some(t) = self.selected.clone() {
             self.share_error = None;
+            #[cfg(windows)]
             let _ = self.cmd.send(Cmd::Share(t));
+            #[cfg(target_os = "linux")]
+            match self.cmd.send(Cmd::Share(t)) {
+                Ok(()) => self.linux.pending = Some(Pending::Picking),
+                Err(_) => self.share_error = Some("Desktop host is unavailable.".into()),
+            }
         }
         cx.notify();
     }
 
     fn stop_share(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
         let _ = self.cmd.send(Cmd::Unshare);
+        #[cfg(target_os = "linux")]
+        match self.cmd.send(Cmd::Unshare) {
+            Ok(()) => {
+                self.linux.pending = Some(Pending::Stopping);
+                self.qr_for = None;
+                self.copied = None;
+                self.linux.peers.clear();
+            }
+            Err(_) => {
+                self.clear_linux_share();
+                self.net = Net::Failed("Desktop host is unavailable.".into());
+            }
+        }
         cx.notify();
     }
 
+    #[cfg(windows)]
     fn apply_settings(&mut self, cx: &mut Context<Self>) {
         let v = |e: &Entity<InputState>, cx: &App| e.read(cx).value().trim().to_string();
         let parse_u32 = |s: String, name: &str| s.parse::<u32>().map_err(|_| format!("{name}: not a number"));
@@ -480,19 +621,15 @@ impl AppView {
     fn render_title_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let dark = self.prefs.theme == ThemeChoice::Dark;
-        TitleBar::new()
-            // Flat, theme-coloured bar (the default is a gradient).
-            .bg(theme.title_bar)
-            .border_color(theme.title_bar_border)
-            .child(
-                h_flex()
+        let controls = h_flex()
                     .w_full()
                     .pr_2()
                     .gap_2()
                     .items_center()
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Screen Share"))
-                    .child(div().flex_1())
-                    .when(self.tray.is_some(), |d| {
+                    .child(div().flex_1());
+        #[cfg(windows)]
+        let controls = controls.when(self.tray.is_some(), |d| {
                         d.child(
                             div().id("hide-area").occlude().child(
                                 Button::new("hide-to-tray")
@@ -504,8 +641,8 @@ impl AppView {
                                     .on_click(cx.listener(|v, _, _, cx| v.hide_to_tray(cx))),
                             ),
                         )
-                    })
-                    .child(
+                    });
+        let controls = controls.child(
                         // The whole title bar is a window-drag area. `occlude` takes the button out
                         // of it, otherwise Windows reports HTCAPTION here and a real mouse click
                         // starts a window move instead of reaching the button.
@@ -519,13 +656,16 @@ impl AppView {
                                 .text_color(theme.muted_foreground)
                                 .on_click(cx.listener(|v, _, window, cx| v.toggle_theme(window, cx))),
                         ),
-                    ),
-            )
+                    );
+        TitleBar::new()
+            .bg(theme.title_bar)
+            .border_color(theme.title_bar_border)
+            .child(controls)
     }
 
-    fn render_sources(&mut self, window_w: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    #[cfg(windows)]
+    fn source_choices(&self, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
         let theme = cx.theme().clone();
-        let sharing = self.sharing.is_some();
         let rows: Vec<AnyElement> = if self.source_tab == 0 {
             self.windows
                 .iter()
@@ -568,19 +708,7 @@ impl AppView {
                 })
                 .collect()
         };
-        let empty = rows.is_empty();
-
-        v_flex()
-            .w(px(sources_width(window_w)))
-            .h_full()
-            .flex_shrink_0()
-            .rounded_xl()
-            .overflow_hidden()
-            .bg(crate::theme::well(cx))
-            .border_1()
-            .border_color(theme.border)
-            .child(
-                h_flex()
+        let header = h_flex()
                     .p_2()
                     .gap_2()
                     .items_center()
@@ -605,8 +733,25 @@ impl AppView {
                                 v.refresh_sources();
                                 cx.notify();
                             })),
-                    ),
-            )
+                    );
+        (header.into_any_element(), rows)
+    }
+
+    fn render_sources(&mut self, window_w: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let (header, rows) = self.source_choices(cx);
+        let empty = rows.is_empty();
+
+        v_flex()
+            .w(px(sources_width(window_w)))
+            .h_full()
+            .flex_shrink_0()
+            .rounded_xl()
+            .overflow_hidden()
+            .bg(crate::theme::well(cx))
+            .border_1()
+            .border_color(theme.border)
+            .child(header)
             .child(
                 div()
                     .id("source-list")
@@ -622,7 +767,14 @@ impl AppView {
                     .gap_2()
                     .border_t_1()
                     .border_color(theme.border)
-                    .child(if sharing {
+                    .child(self.source_actions(cx)),
+            )
+    }
+
+    #[cfg(windows)]
+    fn source_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let sharing = self.sharing.is_some();
+        v_flex().gap_2().child(if sharing {
                         Button::new("stop").danger().label("Stop sharing").on_click(cx.listener(|v, _, _, cx| v.stop_share(cx)))
                     } else {
                         Button::new("start")
@@ -637,8 +789,7 @@ impl AppView {
                                 cx.listener(|v, _, _, cx| v.start_share(cx)),
                             ),
                         )
-                    }),
-            )
+                    })
     }
 
     fn render_status(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -650,7 +801,17 @@ impl AppView {
             (_, Some(t), None) => (theme.success, format!("Sharing: {t}")),
             (_, None, _) => (theme.muted_foreground, "Not sharing".to_string()),
         };
-        let connected = self.peers.iter().filter(|p| p.state == "connected").count();
+        #[cfg(target_os = "linux")]
+        let (dot, text) = match self.linux.pending {
+            Some(Pending::Picking) => (theme.warning, "Waiting for the system picker…".into()),
+            Some(Pending::Stopping) => (theme.warning, "Stopping…".into()),
+            None => (dot, text),
+        };
+        #[cfg(windows)]
+        let viewer_count = format!("{}/{} viewers", self.peers.iter().filter(|p| p.state == "connected").count(), self.cfg.max_viewers);
+        #[cfg(target_os = "linux")]
+        let viewer_count = format!("{} admitted", self.linux.peers.iter().filter(|p| p.admitted).count());
+        #[cfg(windows)]
         let link = match (&self.cfg.signaling, &self.link) {
             (SignalingMode::Embedded, _) => "built-in signaling".to_string(),
             (_, Some(LinkStatus::Connected)) => "external signaling: connected".to_string(),
@@ -658,6 +819,14 @@ impl AppView {
             (_, Some(LinkStatus::Disconnected(r))) => format!("external signaling: {r}"),
             (_, None) => "external signaling".to_string(),
         };
+        #[cfg(windows)]
+        let detail = self.source.clone().unwrap_or_else(|| match &self.net {
+            Net::Running { adapter, .. } => format!("GPU: {adapter} · {link}"),
+            Net::Failed(e) => e.clone(),
+            Net::Starting => "starting network…".into(),
+        });
+        #[cfg(target_os = "linux")]
+        let detail = self.status_detail();
         v_flex()
             .gap_1()
             .p_4()
@@ -671,15 +840,9 @@ impl AppView {
                     .items_center()
                     .child(div().size(px(10.)).rounded_full().bg(dot))
                     .child(div().flex_1().min_w_0().truncate().text_lg().font_weight(FontWeight::SEMIBOLD).child(text))
-                    .child(div().flex_shrink_0().text_sm().child(format!("{connected}/{} viewers", self.cfg.max_viewers))),
+                    .child(div().flex_shrink_0().text_sm().child(viewer_count)),
             )
-            .child(div().text_sm().text_color(theme.muted_foreground).child(self.source.clone().unwrap_or_else(|| {
-                match &self.net {
-                    Net::Running { adapter, .. } => format!("GPU: {adapter} · {link}"),
-                    Net::Failed(e) => e.clone(),
-                    Net::Starting => "starting network…".into(),
-                }
-            })))
+            .child(div().text_sm().text_color(theme.muted_foreground).child(detail))
             .when_some(self.share_error.clone(), |d, e| d.child(div().text_sm().text_color(theme.danger).child(e)))
     }
 
@@ -688,6 +851,18 @@ impl AppView {
         let urls = match &self.net {
             Net::Running { urls, .. } => urls.clone(),
             _ => vec![],
+        };
+        #[cfg(target_os = "linux")]
+        let urls = if self.sharing.is_some() && self.linux.pending.is_none() { urls } else { vec![] };
+        #[cfg(windows)]
+        let instructions = "Open the link in Chrome or Edge on any device in this network. Add ?stats for statistics.";
+        #[cfg(target_os = "linux")]
+        let instructions = if urls.is_empty() {
+            "Start sharing and choose a source to get a viewer link."
+        } else if self.cfg.lan_ip.is_none() {
+            "This link works only on this machine. To invite another device, use Private LAN in Settings."
+        } else {
+            "Open this link on the same private network. The viewer must trust the certificate for this IP."
         };
         let mut col = v_flex().gap_2().child(div().font_weight(FontWeight::SEMIBOLD).child("Viewer link"));
         if urls.is_empty() {
@@ -715,17 +890,20 @@ impl AppView {
                     }))),
             );
         }
-        if let Some(u) = &self.qr_for {
+        if let Some(u) = self.qr_for.as_ref().filter(|u| urls.contains(u)) {
             col = col.child(h_flex().child(crate::qr::render(u, 4.0)));
         }
         col.child(
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("Open the link in Chrome or Edge on any device in this network. Add ?stats for statistics."),
+                .child(instructions),
         )
     }
+}
 
+#[cfg(windows)]
+impl AppView {
     // ------------------------------------------------------------------------- control key
 
     /// QR text for the control key: the viewer link with the key in the fragment, so the same image
@@ -1122,7 +1300,9 @@ impl AppView {
             "Remote control is available while a whole screen is shared."
         }))
     }
+}
 
+impl AppView {
     fn choice<T: PartialEq + Copy + 'static>(
         &self,
         id: &'static str,
@@ -1148,6 +1328,7 @@ impl AppView {
         row
     }
 
+    #[cfg(windows)]
     fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let d = self.draft.clone();
@@ -1270,6 +1451,7 @@ impl AppView {
 }
 
 /// Width of the "control" column (fits "controlling (paused)" + Revoke).
+#[cfg(windows)]
 const CONTROL_COL: f32 = 230.;
 
 /// Source list width: a third of the window, within 260..380 px.
@@ -1277,6 +1459,7 @@ fn sources_width(window_w: f32) -> f32 {
     (window_w * 0.3).clamp(260., 380.)
 }
 
+#[cfg(windows)]
 fn peer_name(p: &PeerInfo) -> String {
     p.name.clone().unwrap_or_else(|| format!("Viewer {}", p.viewer_id))
 }
@@ -1285,6 +1468,7 @@ fn path_str(p: &Option<PathBuf>) -> String {
     p.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
 }
 
+#[cfg(windows)]
 fn source_row(
     id: SharedString,
     title: String,
@@ -1322,6 +1506,10 @@ impl Render for AppView {
             0 => self.render_settings(cx).into_any_element(),
             _ => self.render_log(cx).into_any_element(),
         };
+        #[cfg(windows)]
+        let invitation = Some(self.render_control_key(cx).into_any_element());
+        #[cfg(target_os = "linux")]
+        let invitation: Option<AnyElement> = None;
         let body = h_flex()
             .flex_1()
             .min_h_0()
@@ -1342,7 +1530,7 @@ impl Render for AppView {
                     .child(self.render_status(cx))
                     .child(self.render_links(cx))
                     .child(self.render_peers(wide_peers, cx))
-                    .child(self.render_control_key(cx))
+                    .children(invitation)
                     .child(
                         v_flex()
                             .gap_3()
