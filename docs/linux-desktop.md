@@ -85,3 +85,9 @@ Before declaring a stable build, on a real Hyprland host and a second private LA
 * Confirm the app is usable at the display's actual scaling and compare the real installed GPUI
   screens with the matching Windows build. Audio, persistent device grants and hardware codecs
   require their own implementation/measurement; do not infer them from a rendered window.
+
+The installed-package CI session uses Sway, PipeWire, and xdg-desktop-portal-wlr's interactive
+dmenu chooser (Fuzzel). The portal enumerates the outputs. The test reads the visible output row
+and exercises both Escape and an explicit acceptance. This changes only the disposable test
+session. The application uses the user's normal XDG ScreenCast picker; a physical Hyprland
+session with its default picker is a separate release check.

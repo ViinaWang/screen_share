@@ -135,7 +135,7 @@ as_desktop_user /usr/bin/python3 -B "$root/scripts/smoke-signal.py" "$app/screen
 apt-get install -y --no-install-recommends \
   sway grim fuzzel wlrctl wl-clipboard dbus-daemon libglib2.0-bin desktop-file-utils \
   mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core tesseract-ocr tesseract-ocr-eng python3-pil \
-  xdg-desktop-portal-wlr slurp pipewire-bin wireplumber wtype procps
+  xdg-desktop-portal-wlr pipewire-bin wireplumber wtype procps
 desktop-file-validate "$menu"
 as_desktop_user bash "$root/scripts/smoke-linux-desktop.sh" "$proof/desktop"
 # The no-sudo package must carry the *same bytes*, not another build.

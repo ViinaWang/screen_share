@@ -22,6 +22,9 @@ from pointer import keep_pointer
 
 PORT = 7800
 SIZE = (1440, 960)
+# The outer private D-Bus session has an eight-minute hard timeout. Keep the last active
+# virtual device (and therefore a usable keymap on the seat) until explicit test teardown.
+SEAT_HOLD_MS = "600000"
 
 
 def wait(label, fn, seconds=18):
@@ -147,6 +150,30 @@ def filtered_menu_result(rows):
     return label([w for w in rows if w[2] > prompt[1]], "screen share")
 
 
+def portal_choice_row(rows, source):
+    """Require a real name underneath the chooser's prompt, not text anywhere on the host."""
+    prompt = label(rows, "share output")
+    if not prompt:
+        return None
+    options = [r for r in rows if prompt[1] < r[2] < prompt[1]+120
+               and abs((r[1]+r[3])/2-prompt[0]) < 360]
+    parts = re.findall(r"[a-z0-9]+", source.lower())
+    # The hyphen in HEADLESS-1 can be included in one OCR word or separate two.
+    return label(options, "".join(parts)) or label(options, " ".join(parts))
+
+
+def install_private_chooser(runtime, config):
+    # xdpw's official dmenu contract: it writes REAL output names to stdin and validates the
+    # ONE line returned by the interactive chooser. Never echo a name, substitute the list, or
+    # autoaccept a sole option. The helper only notes its PID on a separate file, then execs.
+    chooser = runtime / "test-picker"
+    chooser.write_text('#!/bin/sh\nprintf "%s\\n" "$$" >>"$XDG_RUNTIME_DIR/picker-pids"\n'
+                       "exec /usr/bin/fuzzel --dmenu --no-exit-on-keyboard-focus-loss "
+                       "--prompt='Share output: ' --lines=5 --font='DejaVu Sans:size=15'\n")
+    chooser.chmod(0o700)
+    config.write_text(f"[screencast]\nchooser_type=dmenu\nchooser_cmd={chooser}\nmax_fps=15\n")
+
+
 def fuzzel_recorded_launch():
     # The session owns a fresh XDG_CACHE_HOME. Fuzzel 1.9.2 increments its popularity
     # cache only after actually executing a matched item. This is diagnostic, not a pass.
@@ -167,6 +194,8 @@ class Smoke:
         self.listener_observed = threading.Event()
         self.stop_watch = threading.Event()
         self.app_pid = None
+        self.portal_backend_pid = None
+        self.output_name = None
         self.owned_helpers = set()
         self.pointer = None
         self.markers = self.runtime / "picker-pids"
@@ -226,7 +255,7 @@ class Smoke:
                 or "SWAYSOCK" in os.environ or os.environ.get("WLR_BACKENDS") != "headless"
                 or not str(self.runtime).startswith("/tmp/screen-share-qa.")):
             raise RuntimeError("Use smoke-linux-desktop.sh in a disposable, unprivileged installation")
-        for command in ("sway", "swaymsg", "grim", "wlrctl", "wtype", "slurp", "fuzzel", "wl-paste",
+        for command in ("sway", "swaymsg", "grim", "wlrctl", "wtype", "fuzzel", "wl-paste",
                         "dbus-monitor", "dbus-update-activation-environment", "pipewire", "wireplumber",
                         "pw-dump", "gdbus", "tesseract"):
             if not shutil.which(command):
@@ -237,17 +266,13 @@ class Smoke:
         assert entry.get_name() == "Screen Share" and not entry.get_boolean("Terminal")
         assert not listeners(), "Port 7800 is already occupied in the test environment"
 
-        # This config always uses a real, interactive slurp output picker, never chooser_type=none.
+        # This config is private to the disposable test session, not a system/user portal override.
         config = Path(os.environ["XDG_CONFIG_HOME"])
         for sub in ("xdg-desktop-portal", "xdg-desktop-portal-wlr"):
             (config / sub).mkdir()
         (config / "xdg-desktop-portal/portals.conf").write_text("[preferred]\ndefault=wlr\n")
-        chooser = self.runtime / "test-picker"
-        chooser.write_text('#!/bin/sh\nprintf "%s\\n" "$$" >>"$XDG_RUNTIME_DIR/picker-pids"\n'
-                           "exec /usr/bin/slurp -f '%o' -or\n")
-        chooser.chmod(0o700)
-        (config / "xdg-desktop-portal-wlr/config").write_text(
-            f"[screencast]\nchooser_type=simple\nchooser_cmd={chooser}\nmax_fps=15\n")
+        wlr_config = config / "xdg-desktop-portal-wlr/config"
+        install_private_chooser(self.runtime, wlr_config)
         conf = self.runtime / "sway.conf"
         conf.write_text(f"output HEADLESS-1 mode --custom {SIZE[0]}x{SIZE[1]}@60Hz\n"
                         "default_border none\ndefault_floating_border none\nseat seat0 fallback true\n"
@@ -261,11 +286,12 @@ class Smoke:
         outputs = self.swipe("-t", "get_outputs")
         assert len(outputs) == 1 and outputs[0]["name"] == "HEADLESS-1" and outputs[0]["active"]
         assert (outputs[0]["rect"]["width"], outputs[0]["rect"]["height"]) == SIZE
+        self.output_name = outputs[0]["name"]
         self.pointer = keep_pointer(d)
         (self.out / "headless-output.json").write_text(json.dumps(outputs, indent=2))
         run("dbus-update-activation-environment", "WAYLAND_DISPLAY", "SWAYSOCK", "XDG_CURRENT_DESKTOP",
             "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "XDG_CONFIG_HOME", "XDG_DATA_DIRS")
-        self.start("keyboard", ["wtype", "-s", "480000", "-k", "Escape"])
+        self.start("keyboard", ["wtype", "-s", SEAT_HOLD_MS, "-k", "Escape"])
         self.start("pipewire", ["pipewire"])
         wait("private PipeWire socket", lambda: (self.runtime / "pipewire-0").is_socket())
         self.start("wireplumber", ["wireplumber"])
@@ -273,7 +299,10 @@ class Smoke:
                            ("xdg-desktop-portal", "org.freedesktop.portal.Desktop")):
             unit = configparser.ConfigParser(interpolation=None)
             unit.read(f"/usr/share/dbus-1/services/{dbus}.service")
-            self.start(name, shlex.split(unit["D-BUS Service"]["Exec"]))
+            argv = shlex.split(unit["D-BUS Service"]["Exec"])
+            if name == "xdg-desktop-portal-wlr":
+                argv.extend(["--config", str(wlr_config)])
+            self.start(name, argv)
         def portal_ready():
             p = sp.run(["gdbus", "call", "--session", "--timeout", "2", "--dest",
                         "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop",
@@ -282,6 +311,12 @@ class Smoke:
             m = re.search(rb"uint32 (\d+)", p.stdout)
             return p.returncode == 0 and m and int(m[1]) & 1
         wait("real ScreenCast monitor support", portal_ready, 25)
+        reply = run("gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
+                    "--object-path", "/org/freedesktop/DBus",
+                    "--method", "org.freedesktop.DBus.GetConnectionUnixProcessID",
+                    "org.freedesktop.impl.portal.desktop.wlr")
+        self.portal_backend_pid = int(re.search(rb"uint32 (\d+)", reply)[1])
+        assert Path(f"/proc/{self.portal_backend_pid}/exe").resolve().name == "xdg-desktop-portal-wlr"
         self.begin_observation()
 
     def begin_observation(self):
@@ -312,17 +347,46 @@ class Smoke:
 
     def pick(self, i):
         def pid():
-            if self.markers.exists():
-                lines = self.markers.read_text().splitlines()
-                if len(lines) >= i:
-                    p = int(lines[i-1])
-                    if pid_alive(p):
-                        try:
-                            if Path(f"/proc/{p}/exe").resolve().name == "slurp":
-                                return p
-                        except FileNotFoundError:
-                            pass
-        return wait(f"actual slurp picker #{i}", pid, 28)
+            if not self.markers.exists():
+                return None
+            entries = self.markers.read_text().splitlines()
+            if len(entries) < i:
+                return None
+            p = int(entries[i-1])
+            if not pid_alive(p):
+                raise RuntimeError(f"Portal chooser #{i} exited before a decision; see the portal logs")
+            try:
+                exe = Path(f"/proc/{p}/exe")
+                argv = Path(f"/proc/{p}/cmdline").read_bytes().split(b"\x00")
+                if (exe.samefile("/usr/bin/fuzzel") and b"--dmenu" in argv
+                        and p in children(self.portal_backend_pid)):
+                    return p
+            except (FileNotFoundError, ProcessLookupError):
+                return None
+        picker = wait(f"interactive xdpw-owned output chooser #{i}", pid, 28)
+        def offered():
+            if not pid_alive(picker):
+                raise RuntimeError("Portal chooser exited without a user decision")
+            frame = self.shot(f"picker-{i}")
+            with Image.open(frame) as im:
+                for local in (False, True):
+                    rows = words(im, local=local)
+                    (self.out / f"picker-{i}.txt").write_text(" ".join(r[0] for r in rows)+"\n")
+                    if portal_choice_row(rows, self.output_name):
+                        return True
+        wait(f"visible portal-supplied {self.output_name} in chooser #{i}", offered)
+        assert self.monitor_members.count("ScreenCast.OpenPipeWireRemote") == (1 if i == 3 else 0)
+        self.log(f"PASS: portal PID {self.portal_backend_pid} owns interactive chooser {picker}; "
+                 f"{self.output_name} is visible, no new capture grant before this decision.")
+        return picker
+
+    def decide_picker(self, i, picker, key):
+        if key not in ("Escape", "Return") or not pid_alive(picker):
+            raise RuntimeError("The portal chooser must still be open for a user decision")
+        # A real key press/release to the focused picker; its stdout, not this test, supplies
+        # the choice to the backend. Do not drop the active keyboard/keymap out of a live seat.
+        self.start(f"picker-{i}-key", ["wtype", "-k", key, "-s", SEAT_HOLD_MS])
+        wait(f"portal chooser #{i} closed after {key}", lambda: not pid_alive(picker))
 
     def presses_start(self, name):
         self.click(self.see(name, "start sharing", footer=True))
@@ -361,7 +425,7 @@ class Smoke:
         # wtype 0.4 processes "-" in order: an empty, open stdin pauses after typing and
         # EOF continues to Return. No sleeps guess whether the menu has finished filtering.
         keys = self.start("menu-input", ["wtype", "-d", "45", "Screen Share", "-", "-k", "Return",
-                                         "-s", "1500"], stdin=sp.PIPE)
+                                         "-s", SEAT_HOLD_MS], stdin=sp.PIPE)
         def selected():
             if launcher.poll() is not None or keys.poll() is not None:
                 raise RuntimeError("The menu or its single keyboard exited before confirmation")
@@ -454,8 +518,7 @@ class Smoke:
                 assert json.load(response)["share"]["state"] == "offline"
         workers = self.helpers()
         assert workers
-        run("wtype", "-k", "Escape")
-        wait("declined picker exited", lambda: not pid_alive(picker))
+        self.decide_picker(1, picker, "Escape")
         self.no_share(workers)
         self.see("04-denied-idle", "not sharing")
         self.see("04-denied-error", "declined")
@@ -463,14 +526,14 @@ class Smoke:
         self.log("PASS: OS picker declined; visible error, no PipeWire grant, child/listener removed.")
 
         self.presses_start("05-retry")
-        self.pick(2)
-        self.click((SIZE[0] // 2, SIZE[1] // 2))
+        picker = self.pick(2)
+        self.decide_picker(2, picker, "Return")
         self.see("06-live", "stop sharing", footer=True)
         self.click(self.see("06-link", "copy", (SIZE[0]*.3, 0, SIZE[0], SIZE[1]/2)))
         uri = run("wl-paste", "--no-newline", timeout=5).decode()
         assert uri == "http://127.0.0.1:7800/", "Clipboard did not contain actual loopback viewer URL"
         assert listeners() == ["0100007F"], "Expected exactly one IPv4 loopback listener"
-        assert "ScreenCast.OpenPipeWireRemote" in self.monitor_members
+        assert "ScreenCast.Start" in self.monitor_members and "ScreenCast.OpenPipeWireRemote" in self.monitor_members
         with urllib.request.urlopen(uri, timeout=5) as reply:
             assert reply.status == 200 and b'id="device-dialog"' in reply.read(), "Packaged Viewer missing"
         self.log("PASS: real picker grant → native publisher → URL copied via Wayland clipboard → packaged Viewer HTML.")
@@ -501,8 +564,8 @@ class Smoke:
 
         # Most important combined case: close an *active* share, not just an idle window.
         self.presses_start("10-restart")
-        self.pick(3)
-        self.click((SIZE[0] // 2, SIZE[1] // 2))
+        picker = self.pick(3)
+        self.decide_picker(3, picker, "Return")
         self.see("10-live-again", "stop sharing", footer=True)
         workers = self.helpers()
         assert workers and listeners() == ["0100007F"] and self.tree()["focused"]

@@ -1,5 +1,7 @@
 """Small logic checks; these do not claim the full integration gate passed."""
 import socket
+import subprocess
+import configparser
 import os
 import json
 import shutil
@@ -10,11 +12,12 @@ import unittest
 from unittest.mock import Mock, patch
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from observe_launch import observe, startup_stderr
 from pointer import keep_pointer
-from smoke import Smoke, filtered_menu_result, fuzzel_recorded_launch, label, rendered_label, source_footer
+from smoke import (Smoke, SEAT_HOLD_MS, filtered_menu_result, fuzzel_recorded_launch, install_private_chooser,
+                   label, portal_choice_row, rendered_label, source_footer, words)
 
 
 def pack(*args):
@@ -92,6 +95,62 @@ class HarnessTests(unittest.TestCase):
             point, _ = rendered_label(crop, "start sharing")
         self.assertIsNotNone(point)
         self.assertTrue(150 < point[0] < 255 and 425 < point[1] < 452, point)
+
+    def test_portal_offers_the_visible_source_below_its_own_prompt(self):
+        # Synthetic visual unit (not a real portal run): same font/size as the private picker.
+        im = Image.new("RGB", (600, 130), "#23252b")
+        draw = ImageDraw.Draw(im)
+        font = ImageFont.truetype("DejaVuSans.ttf", 20)
+        draw.text((18, 18), "Share output: ", fill="#efefef", font=font)
+        draw.rectangle((12, 50, 588, 80),fill="#3f4350")
+        draw.text((24, 52), "HEADLESS-1", fill="#ffffff", font=font)
+        rows = words(im)
+        self.assertIsNotNone(portal_choice_row(rows, "HEADLESS-1"), rows)
+        self.assertIsNone(portal_choice_row(rows, "HEADLESS-2"))
+        # Help text elsewhere, or the display name without the chooser, cannot approve.
+        self.assertIsNone(portal_choice_row(rows[2:], "HEADLESS-1"))
+        displaced = [(t,x,y+200,X,Y+200) if y>48 else (t,x,y,X,Y) for t,x,y,X,Y in rows]
+        self.assertIsNone(portal_choice_row(displaced, "HEADLESS-1"))
+
+    def test_chooser_forwards_backend_stdin_and_only_interactive_stdout(self):
+        # Make a test-only executable in place of the system menu in a COPY of the generated
+        # helper. It stands in for the human decision; the shipping QA config has no stub knob.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "config"
+            install_private_chooser(root, config)
+            ini = configparser.ConfigParser(interpolation=None)
+            ini.read(config)
+            self.assertEqual(ini["screencast"]["chooser_type"], "dmenu")
+            wrapper = Path(ini["screencast"]["chooser_cmd"])
+            source = wrapper.read_text()
+            self.assertIn("exec /usr/bin/fuzzel --dmenu ", source)
+            self.assertNotIn("HEADLESS", source)
+            probe = root / "menu-probe"
+            probe.write_text('#!/bin/sh\ncat > "$XDG_RUNTIME_DIR/offered"\n'
+                             '[ "$1" = --dmenu ] || exit 42\n'
+                             '[ "$DECISION" = accept ] || exit 1\n'
+                             'sed -n "2p" "$XDG_RUNTIME_DIR/offered"\n')
+            probe.chmod(0o700)
+            wrapper.write_text(source.replace("/usr/bin/fuzzel", str(probe)))
+            offered = b"Display-A\nDisplay-B\n"
+            for decision, code, stdout in (("cancel", 1, b""), ("accept", 0, b"Display-B\n")):
+                r = subprocess.run([str(wrapper)], input=offered, capture_output=True, timeout=3,
+                                   env=dict(os.environ, XDG_RUNTIME_DIR=tmp, DECISION=decision))
+                self.assertEqual((r.returncode, r.stdout), (code, stdout))
+                self.assertEqual((root/"offered").read_bytes(), offered)
+            self.assertEqual(len((root/"picker-pids").read_text().splitlines()), 2)
+
+    def test_picker_decision_requires_live_picker_and_sends_a_real_key(self):
+        smoke = object.__new__(Smoke)
+        smoke.start = Mock()
+        with patch("smoke.pid_alive", side_effect=[True, False]):
+            smoke.decide_picker(2, 1234, "Return")
+        smoke.start.assert_called_once_with("picker-2-key", ["wtype","-k","Return","-s",SEAT_HOLD_MS])
+        with patch("smoke.pid_alive", return_value=False), self.assertRaises(RuntimeError):
+            smoke.decide_picker(3, 1234, "Return")
+        with self.assertRaises(RuntimeError):
+            smoke.decide_picker(3, 1234, "Display-A")
 
     def test_menu_observer_preserves_selected_command_and_observes_real_exit(self):
         with tempfile.TemporaryDirectory() as directory:
