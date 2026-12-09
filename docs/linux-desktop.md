@@ -35,14 +35,23 @@ to start: only the portal/PipeWire media worker runs outside the GUI process.
 
 ### CachyOS / Arch and other Linux x86-64 desktops
 
-Use the **linux-x86_64-user.tar.gz** asset, not the Debian package. Extract it, open
-the `screen-share-user` directory and run `./install.sh` **once as yourself**, without sudo.
-After that launch **Screen Share** from the menu exactly as above. The installer checks the
-actual system Python, shared libraries, and media plugins. It does not add the AUR, run pip,
-install a CA, or change your compositor. `./install.sh --check` shows missing prerequisites
-without installing anything; see the included README for runtime details. A working
-Hyprland ScreenCast portal/PipeWire session is still required. `./install.sh --uninstall`
-removes the app and menu entry without deleting your settings. Real CachyOS validation is a release gate.
+On Arch or CachyOS with **standard CPython 3.14**, use the
+**linux-x86_64-user-arch-cp314.tar.gz** asset from the dedicated CI gate.
+It keeps the tested aiortc dependency set inside the user installation. PyAV,
+PyGObject, GStreamer, PipeWire and the Wayland portal are still the distro's
+packages. See the bundled README for the exact prerequisites. No pip, AUR,
+network access or sudo is used by the app installer.
+
+The regular **linux-x86_64-user.tar.gz** still expects all native dependencies
+from the distro. For either archive, extract it, run `./install.sh --check`,
+then `./install.sh` and open **Screen Share** from the menu. Use a matching
+archive if Python or the PyAV API has changed. The installer won't overwrite
+an installed app. Quit and run the printed `uninstall` path before installing
+a different version; it removes the app and its entry, not personal settings.
+
+The Arch CI gate checks the private runtime, real packaging and uninstall
+on a clean official Arch userspace. It does not establish real CachyOS/Hyprland
+capture or hardware support. A working portal/PipeWire session is still needed.
 
 ### Watch from a second machine
 

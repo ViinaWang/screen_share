@@ -88,6 +88,8 @@ def start_options(msg):
 
 async def native(msg, operator):
     uri, token, ca, cursor, source = start_options(msg)
+    from arch_runtime import enable_arch_runtime
+    enable_arch_runtime()
     try:
         import aiohttp
         from capture import Capture

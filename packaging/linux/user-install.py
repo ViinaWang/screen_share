@@ -1,11 +1,11 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 """Install a verified, prebuilt Linux desktop app for the current user. No package manager or network."""
 import argparse
 import ctypes
 from hashlib import sha256
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
@@ -16,6 +16,8 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 STAMP = ".screen-share-user-install.json"
 DOCS = {"README.txt", "copyright", "LICENSE-LUCIDE"}
+ARCH_RUNTIME = "arch-runtime-cp314"
+ARCH_MANIFEST = ARCH_RUNTIME + ".json"
 META = {"screen-share.desktop", "screen-share.svg", "install.sh", "user-install.py", "VERSION"} | DOCS
 
 
@@ -32,8 +34,17 @@ def digest(path):
 
 
 def app_file(name):
-    return name in ("screen-share", "screen-share-signal") or re.fullmatch(
-        r"linux_host/(?!test_)[a-z][a-z0-9_]*\.py", name) is not None
+    if name in ("screen-share", "screen-share-signal", ARCH_MANIFEST):
+        return True
+    if re.fullmatch(r"linux_host/(?!test_)[a-z][a-z0-9_]*\.py", name):
+        return True
+    parts = PurePosixPath(name).parts
+    return (len(parts) >= 3 and parts[0] == ARCH_RUNTIME and "/".join(parts) == name and
+            all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", x) and not x.endswith(".pth") for x in parts))
+
+
+def parent_dirs(names):
+    return {str(d) for n in names for d in PurePosixPath(n).parents} - {"."}
 
 
 def check_hashes():
@@ -55,8 +66,18 @@ def check_hashes():
         if not f.is_file() or digest(f) != expected:
             fail(f"Corrupt or missing file: {name}. Re-download the archive.")
     if not (META | {"app/screen-share", "app/screen-share-signal", "app/linux_host/desktop_bridge.py",
-                     "app/linux_host/publisher.py"}) <= names:
+                     "app/linux_host/publisher.py", "app/linux_host/arch_runtime.py"}) <= names:
         fail("Incomplete application payload.")
+    root = HERE / "app" / ARCH_RUNTIME
+    marker = HERE / "app" / ARCH_MANIFEST
+    if os.path.lexists(root) or os.path.lexists(marker):
+        prefix = f"app/{ARCH_RUNTIME}/"
+        listed = {n for n in names if n.startswith(prefix)}
+        if f"app/{ARCH_MANIFEST}" not in names or not listed or root.is_symlink():
+            fail("Incomplete Arch runtime. Re-download the archive.")
+        found = {p.relative_to(HERE).as_posix() for p in root.rglob("*") if not p.is_dir() or p.is_symlink()}
+        if listed != found:
+            fail("Unexpected Arch runtime contents. Re-extract the verified archive.")
     return names
 
 
@@ -76,18 +97,25 @@ def runtime():
             fail(f"Missing graphics runtime: {error}. Install your distro's library/driver first.")
     script = """import sys
 sys.path.insert(0, sys.argv[1])
+from arch_runtime import CapsuleDependencyError, CapsuleError, enable_arch_runtime
+try:
+    enable_arch_runtime()
+except (CapsuleError, CapsuleDependencyError) as error:
+    print(str(error), file=sys.stderr)
+    raise SystemExit(42)
 import capture, desktop_bridge, portal, publisher
 from gi.repository import Gst
 Gst.init(None)
 for element in ('pipewiresrc', 'queue', 'videoconvert', 'videoscale', 'appsink'):
     if not Gst.ElementFactory.find(element): raise RuntimeError('GStreamer plugin missing: ' + element)
 """
-    r = subprocess.run(["/usr/bin/python3", "-E", "-s", "-B", "-c", script,
+    r = subprocess.run(["/usr/bin/python3", "-E", "-s", "-P", "-B", "-c", script,
                         str(HERE / "app/linux_host")], text=True, capture_output=True)
     if r.returncode:
-        fail("Native capture dependencies are missing from /usr/bin/python3 or GStreamer.\n"
-             + (r.stderr.strip().splitlines() or ["Dependency check failed."])[-1] +
-             "\nSee README.txt. No files installed; no system packages were changed.")
+        detail = (r.stderr.strip().splitlines() or ["Dependency check failed."])[-1]
+        context = "" if r.returncode == 42 else "Native capture dependencies are missing from /usr/bin/python3 or GStreamer.\n"
+        fail(context + detail + "\nSee README.txt. No files installed; no system packages were changed.")
+
 
 
 def roots():
@@ -125,9 +153,13 @@ def install():
     # Only publish the menu entry after a complete installation. Neither mkdir nor
     # the hard-link operation overwrites an existing installation or .desktop file.
     target.mkdir(mode=0o700)
-    created = []
+    created, directories = [], []
     try:
-        (target / "linux_host").mkdir()
+        app_dirs = parent_dirs(n.removeprefix("app/") for n in names if n.startswith("app/"))
+        for dirname in sorted(app_dirs, key=lambda n: (n.count("/"), n)):
+            directory = target / dirname
+            directory.mkdir(mode=0o700)
+            directories.append(directory)
         for name in sorted(names):
             if name.startswith("app/"):
                 output = target / name.removeprefix("app/")
@@ -153,7 +185,8 @@ def install():
     except BaseException:
         for p in reversed(created):
             p.unlink(missing_ok=True)
-        (target / "linux_host").rmdir()
+        for directory in reversed(directories):
+            directory.rmdir()
         target.rmdir()
         raise
     print(f"Installed Screen Share. Open it from the application menu.\nUninstall: {target / 'uninstall'}")
@@ -171,12 +204,13 @@ def uninstall():
         fail("Invalid installation record; nothing removed.")
     changed = []
     remove = []
+    owned_dirs = parent_dirs(files) | {"linux_host/__pycache__"}
     known_modules = {Path(n).stem for n in files if n.startswith("linux_host/")}
     for p in target.rglob("*"):
         name = str(p.relative_to(target))
         if p.is_symlink():
             changed.append(name)
-        elif p.is_dir() and name in ("linux_host", "linux_host/__pycache__"):
+        elif p.is_dir() and name in owned_dirs:
             pass
         elif p.is_file() and name == STAMP:
             pass
@@ -197,9 +231,11 @@ def uninstall():
     for p in remove:
         p.unlink()
     marker.unlink()
-    for p in (target / "linux_host/__pycache__", target / "linux_host", target):
+    for dirname in sorted(owned_dirs, key=lambda n: (n.count("/"), n), reverse=True):
+        p = target / dirname
         if p.exists():
             p.rmdir()
+    target.rmdir()
     print("Removed the user application and its menu entry. Personal settings and unrelated files were preserved.")
 
 

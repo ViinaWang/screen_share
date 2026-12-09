@@ -12,6 +12,8 @@ import sys
 import time
 from urllib.parse import urlsplit
 
+from arch_runtime import enable_arch_runtime
+enable_arch_runtime()
 import aiohttp
 from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration, RTCIceServer, RTCRtpSender
 from aiortc.contrib.media import MediaRelay

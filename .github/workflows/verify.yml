@@ -168,6 +168,38 @@ jobs:
             ${{ runner.temp }}/packages/screen-share_*_linux-x86_64-user.tar.gz
           if-no-files-found: error
 
+  linux-arch-cp314:
+    name: Linux Arch x64 portable CPython 3.14
+    runs-on: ubuntu-24.04
+    needs: [linux-gpui, viewer]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: viewer
+          path: frontend/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x64-gpui-desktop
+          path: ${{ runner.temp }}/packages
+      - name: Derive offline Arch bundle from the accepted desktop package
+        run: |
+          bash scripts/package-linux-desktop-user.sh --arch-cp314 "$RUNNER_TEMP"/packages/*.deb "$RUNNER_TEMP/packages"
+      - name: Clean Arch preflight, install, import and uninstall (no desktop)
+        run: |
+          docker run --rm --platform linux/amd64 \
+            -v "$PWD/scripts:/qa/scripts:ro" \
+            -v "$PWD/tests/linux-desktop:/qa/tests/linux-desktop:ro" \
+            -v "$RUNNER_TEMP/packages:/pkg:ro" \
+            archlinux@sha256:0324bd70c1c4b19f8fbaf4e3e288445ca85fda2b511567e8696e6c395e6c6917 \
+            bash -c 'bash /qa/scripts/verify-linux-desktop-user-arch.sh /pkg/*_linux-x86_64-user-arch-cp314.tar.gz /pkg/*_linux-x86_64-user.tar.gz'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64-arch-cp314
+          path: ${{ runner.temp }}/packages/*_linux-x86_64-user-arch-cp314.tar.gz
+          if-no-files-found: error
+
   windows:
     runs-on: windows-2025
     needs: viewer
