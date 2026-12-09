@@ -1,6 +1,7 @@
 //! Standalone signaling server + viewer host. The sharer connects to it with
 //! `--signal-url ws(s)://host:port/ws` and the optional publisher token.
 
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -14,8 +15,11 @@ struct Args {
     /// Listen address.
     #[arg(long, default_value = "0.0.0.0:7800")]
     listen: SocketAddr,
-    /// Token the sharer must present (`?role=publisher&token=...`).
-    #[arg(long, env = "SS_PUBLISHER_TOKEN")]
+    /// Emit a single address on stdout once this process binds its listener (for the LAN launcher).
+    #[arg(long, hide = true)]
+    announce_ready: bool,
+    /// Publisher credential. Managed native clients send an Authorization header.
+    #[arg(long, env = "SS_PUBLISHER_TOKEN", hide_env_values = true)]
     publisher_token: Option<String>,
     /// Maximum concurrent viewers.
     #[arg(long, default_value_t = ss_protocol::DEFAULT_MAX_VIEWERS)]
@@ -43,6 +47,7 @@ struct Args {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
@@ -70,7 +75,9 @@ async fn main() -> anyhow::Result<()> {
     let server = ss_signal::serve(hub, ServeOptions { bind: args.listen, tls }).await?;
     let scheme = if server.tls { "https" } else { "http" };
     tracing::info!("viewer page: {scheme}://<this-host>:{}/", server.local_addr.port());
-    tokio::signal::ctrl_c().await?;
-    server.shutdown().await;
-    Ok(())
+    if args.announce_ready {
+        println!("SS_READY_V1 {}", server.local_addr);
+        std::io::stdout().flush()?;
+    }
+    server.until_ctrl_c().await
 }

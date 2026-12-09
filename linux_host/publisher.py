@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import ssl
 import sys
 import time
 from urllib.parse import urlsplit
@@ -19,7 +20,6 @@ from trusted import TrustBook, origin_from_url
 from trust_access import TrustedAccess
 from aiortc.sdp import candidate_from_sdp
 from portal import Portal, approved_lock_monitor, control_unavailable_reason, desktop_kind
-from capture import Capture
 from consent import Grants, translate
 from exchange import Exchange, LABEL, MAX_PEERS, FILE_LIMIT, TEXT_LIMIT, read_local, save_new
 
@@ -45,7 +45,7 @@ class GatedTrack(MediaStreamTrack):
 
 
 class Host:
-    def __init__(self,portal,track,ws, *, exchange_mode=False, trust_book=None, desktop='other'):
+    def __init__(self,portal,track,ws, *, exchange_mode=False, trust_book=None, desktop='other', managed=False):
         if desktop == 'hyprland' and trust_book is not None:
             raise ValueError('Trusted viewers are unavailable on Hyprland.')
         self.desktop = desktop
@@ -60,7 +60,8 @@ class Host:
         self._exchange_mode=exchange_mode
         self.senders, self.subscriptions = {}, {}
         self.trust = TrustedAccess(self, trust_book) if trust_book else None
-        self.signal_ready = not self.trust
+        self.managed = managed
+        self.signal_ready = not (self.trust or managed)
 
     @property
     def sharing(self):
@@ -240,13 +241,16 @@ class Host:
             if message.type!=aiohttp.WSMsgType.TEXT:break
             m=message.json();kind=m.get('type')
             if kind=='welcome':
-                if self.trust and m.get('publisherAuthenticated') is not True:
-                    raise RuntimeError('Trusted sharing requires a matching signaling server that enforces publisher authentication.')
+                if (self.trust or self.managed) and m.get('publisherAuthenticated') is not True:
+                    raise RuntimeError('This session requires a matching signaling server that enforces publisher authentication.')
                 self.signal_ready=True
                 self.ice=[RTCIceServer(urls=i['urls'],username=i.get('username'),credential=i.get('credential')) for i in m.get('iceServers',[])]
                 await self.ws.send_json(dict(type='shareState',share=dict(state='live',title='Hyprland monitor' if self.desktop == 'hyprland' else 'Wayland monitor',hasAudio=False)))
                 continue
-            if kind=='error':print('Signaling refused the session.',flush=True);break
+            if kind=='error':
+                if self.managed:raise RuntimeError('Signaling refused the session.')
+                print('Signaling refused the session.',flush=True);break
+            if self.managed and not self.signal_ready:raise RuntimeError('Signaling did not authenticate the publisher.')
             p=m.get('viewerId')
             if not isinstance(p,str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,80}',p):continue
             pc=self.pcs.get(p)
@@ -264,6 +268,8 @@ class Host:
                     c=candidate_from_sdp(d['candidate'].removeprefix('candidate:'))
                     c.sdpMid=d.get('sdpMid');c.sdpMLineIndex=d.get('sdpMLineIndex');await pc.addIceCandidate(c)
                 except (ValueError,KeyError):pass
+
+        if self.managed:raise RuntimeError('Connection to the bundled signaling server ended.')
 
     def close_exchange(self, p):
         exchange = self.exchange.get(p)
@@ -459,7 +465,23 @@ async def run(args):
     if u.username or u.password or u.query or u.fragment or u.path!='/ws' or not (u.scheme=='wss' or u.scheme=='ws' and u.hostname in ('localhost','127.0.0.1','::1')):
         raise SystemExit('Use wss://server/ws (or ws://127.0.0.1:port/ws) without credentials in the URL.')
     if not sys.stdin.isatty():raise SystemExit('Foreground interactive terminal required; no unattended mode.')
-    token=os.environ.get('SS_PUBLISHER_TOKEN') or getpass.getpass('Publisher token (blank for local development): ')
+    managed = args.managed_signaling
+    token = os.environ.get('SS_PUBLISHER_TOKEN')
+    if managed and not token:raise SystemExit('Missing credential from the LAN launcher.')
+    if not token:token = getpass.getpass('Publisher token (blank for local development): ')
+    # Legacy external servers expect a query credential. The bundled pair uses
+    # a fresh secret in a header so it never appears in URLs or HTTP error strings.
+    params = {'role': 'publisher'} if managed else {'role': 'publisher', 'token': token}
+    options = {'headers': {'Authorization': 'Bearer ' + token}} if managed else {}
+    if args.tls_ca:
+        if u.scheme != 'wss':raise SystemExit('A trusted CA requires wss://.')
+        ctx = ssl.create_default_context()
+        ctx.load_verify_locations(cafile=args.tls_ca)
+        options['ssl'] = ctx
+    try:
+        from capture import Capture
+    except (ImportError, ValueError) as err:
+        raise SystemExit('Native capture dependencies unavailable (check GStreamer/PipeWire, GI and Python packages).') from err
     portal=Portal();track=None;book=None
     try:
         if args.trusted_viewers:
@@ -481,8 +503,8 @@ async def run(args):
             print('Capture: requested embedded cursor from the system portal.', flush=True)
         print('Terminal exchange:', 'OFF in control mode' if args.allow_control else 'available, still needs per-viewer and per-offer approval', flush=True)
         async with aiohttp.ClientSession() as client:
-            async with client.ws_connect(args.url,params={'role':'publisher','token':token},heartbeat=20,max_msg_size=1024*1024) as ws:
-                await Host(portal,track,ws,exchange_mode=not args.allow_control,trust_book=book,desktop=desktop).run()
+            async with client.ws_connect(args.url,params=params,heartbeat=20,max_msg_size=1024*1024,**options) as ws:
+                await Host(portal,track,ws,exchange_mode=not args.allow_control,trust_book=book,desktop=desktop,managed=managed).run()
     except (RuntimeError, TimeoutError) as e:
         raise SystemExit(f'Native share stopped: {e or type(e).__name__}') from e
     finally:
@@ -495,6 +517,8 @@ if __name__=='__main__':
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--url',default='ws://127.0.0.1:7800/ws')
     ap.add_argument('--check-capabilities',action='store_true',help='Report what the current portal advertises without a picker, token or sharing')
+    ap.add_argument('--managed-signaling', action='store_true', help=argparse.SUPPRESS)
+    ap.add_argument('--tls-ca', help='Additional trusted CA for the WSS server (PEM); hostname checks remain enabled')
     ap.add_argument('--show-cursor',action='store_true',help='Request a visible cursor in the monitor stream if the system portal supports it')
     ap.add_argument('--trusted-viewers',metavar='PRIVATE_DIR',help='Opt in to paired browser devices; requires trusted HTTPS/WSS, a publisher token and a working desktop lock monitor')
     ap.add_argument('--allow-control',action='store_true',help='Request keyboard and pointer in the monitor portal picker; turns off terminal exchange for the session')

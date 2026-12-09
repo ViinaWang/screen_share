@@ -2,6 +2,8 @@
 
 The browser publisher is the lowest-friction option for viewing and exchanging files or clipboard text. This **separate foreground publisher** additionally supports remote pointer, keyboard and keysym input through XDG RemoteDesktop when available. It never opens a raw input device or restores earlier permission. There is no background service. It is a distinct publisher: stop any existing publisher first.
 
+For an all-in-one LAN **startup** with the signaling service and viewer bundled, use [the release-candidate launcher](../docs/linux-lan-launcher.md). It runs this publisher in the foreground and shuts everything down together. For a separately managed signaling service, continue below.
+
 On Hyprland, use [the view-only runbook](../docs/hyprland-capabilities.md): one-time viewer admission, optional embedded cursor and separately approved text/file exchange. Neither control nor persistent trust is enabled there.
 
 On Debian-family systems install distro packages: `python3-aiohttp python3-cryptography python3-aiortc python3-av python3-numpy python3-dbus-next python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base`, PipeWire, xdg-desktop-portal and your session’s native backend. On other distributions use their equivalents. Run from an interactive terminal, alongside a separately running `screen-share-signal` serving the matching viewer. Example:

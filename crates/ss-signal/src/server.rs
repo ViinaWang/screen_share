@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::Context;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -48,6 +48,16 @@ pub struct ServerHandle {
 }
 
 impl ServerHandle {
+    /// Foreground standalone service: do not keep the PID alive after a listener failure.
+    pub async fn until_ctrl_c(mut self) -> anyhow::Result<()> {
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result?,
+            _ = &mut self.task => anyhow::bail!("signaling listener stopped"),
+        }
+        self.shutdown().await;
+        Ok(())
+    }
+
     pub async fn shutdown(self) {
         self.handle.graceful_shutdown(Some(Duration::from_millis(500)));
         let _ = self.task.await;
@@ -177,11 +187,26 @@ struct WsQuery {
     token: Option<String>,
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, Query(q): Query<WsQuery>, State(hub): State<Hub>) -> Response {
+fn publisher_credential(headers: &HeaderMap, legacy: Option<String>) -> Option<String> {
+    // Browsers and older standalone/Windows clients still use the query. If a
+    // header was supplied, don't silently fall back to a different credential.
+    match headers.get(header::AUTHORIZATION) {
+        Some(value) => value.to_str().ok()?.strip_prefix("Bearer ").map(str::to_owned),
+        None => legacy,
+    }
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    Query(q): Query<WsQuery>,
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+) -> Response {
     let publisher = q.role.as_deref() == Some("publisher");
+    let token = publisher_credential(&headers, q.token);
     ws.on_upgrade(move |socket| async move {
         if publisher {
-            publisher_socket(socket, hub, q.token).await
+            publisher_socket(socket, hub, token).await
         } else {
             viewer_socket(socket, hub).await
         }
@@ -254,4 +279,19 @@ async fn publisher_socket(socket: WebSocket, hub: Hub, token: Option<String>) {
     }
     hub.disconnect_publisher(pub_id);
     send_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_bearer_and_legacy_publishers_have_unambiguous_credentials() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(publisher_credential(&headers, Some("legacy".into())).as_deref(), Some("legacy"));
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer native"));
+        assert_eq!(publisher_credential(&headers, None).as_deref(), Some("native"));
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic other"));
+        assert_eq!(publisher_credential(&headers, Some("legacy".into())), None);
+    }
 }
