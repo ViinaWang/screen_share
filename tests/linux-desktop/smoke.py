@@ -107,6 +107,25 @@ def label(rows, phrase, region=None):
     return None
 
 
+def filtered_menu_result(rows):
+    """Require BOTH the search text and a separate application row, not the typed query twice."""
+    prompt = label(rows, "applications screen share")
+    if prompt is None:
+        return None
+    # Fuzzel draws results below the search box, even if the same string appears in both.
+    return label([w for w in rows if w[2] > prompt[1]], "screen share")
+
+
+def fuzzel_recorded_launch():
+    # The session owns a fresh XDG_CACHE_HOME. Fuzzel 1.9.2 increments its popularity
+    # cache only after actually executing a matched item. This is diagnostic, not a pass.
+    path = Path(os.environ["XDG_CACHE_HOME"]) / "fuzzel"
+    if not path.is_file():
+        return False
+    return any(re.fullmatch(r"Screen Share\|[1-9][0-9]*", line)
+               for line in path.read_text(errors="replace").splitlines())
+
+
 class Smoke:
     def __init__(self, out, desktop, app):
         self.out = out
@@ -126,9 +145,9 @@ class Smoke:
             print(s, file=fp)
         print(s, flush=True)
 
-    def start(self, name, args, *, extra_env=None):
+    def start(self, name, args, *, extra_env=None, stdin=sp.DEVNULL):
         with (self.out / f"{name}.log").open("ab") as log:
-            p = sp.Popen(args, stdout=log, stderr=log, stdin=sp.DEVNULL,
+            p = sp.Popen(args, stdout=log, stderr=log, stdin=stdin,
                          env={**os.environ, **(extra_env or {})})
         self.procs.append(p)
         return p
@@ -307,6 +326,25 @@ class Smoke:
         elif closed_before is not None:
             wait("portal session closed", lambda: self.monitor_members.count("Session.Close") > closed_before)
 
+    def confirm_filtered_menu(self, launcher):
+        # Keep one input device and one keymap from search through confirmation. Replacing
+        # wtype between those stages can make Sway clear/refocus its active keyboard; Noble
+        # Fuzzel normally exits successfully on that leave *without executing the entry*.
+        # wtype 0.4 processes "-" in order: an empty, open stdin pauses after typing and
+        # EOF continues to Return. No sleeps guess whether the menu has finished filtering.
+        keys = self.start("menu-input", ["wtype", "-d", "45", "Screen Share", "-", "-k", "Return",
+                                         "-s", "1500"], stdin=sp.PIPE)
+        def selected():
+            if launcher.poll() is not None or keys.poll() is not None:
+                raise RuntimeError("The menu or its single keyboard exited before confirmation")
+            image = self.shot("01-menu-selection")
+            with Image.open(image) as im:
+                rows = words(im)
+            (self.out / "01-menu-selection.txt").write_text(" ".join(row[0] for row in rows) + "\n")
+            return filtered_menu_result(rows)
+        wait("visible filtered application row beneath the query", selected, 26)
+        keys.stdin.close()  # the SAME keyboard now sends Return with the original search focus
+
     def exercise(self):
         # Fuzzel's normal mode enumerates installed desktop entries. Do not pass Exec, the binary,
         # a desktop file path or dmenu items. Fuzzel 1.9.2 sends the selected program's stdio to
@@ -316,16 +354,12 @@ class Smoke:
         observe = self.runtime / "observe-selected.py"
         observe.symlink_to(Path(__file__).with_name("observe_launch.py").resolve())
         launcher = self.start("menu", ["fuzzel", "--prompt=Applications: ", "--lines=5",
-                                  "--font=DejaVu Sans:size=15",
+                                  "--font=DejaVu Sans:size=15", "--no-exit-on-keyboard-focus-loss",
                                   f"--launch-prefix=/usr/bin/python3 -B {observe}"],
                               extra_env={"SS_MENU_EVIDENCE": str(self.out), "SS_MENU_EXPECT_ELF": str(self.app),
                                          "RUST_BACKTRACE": "1"})
         self.see("00-app-menu", "applications")
-        run("wtype", "-d", "45", "Screen Share")
-        self.see("01-menu-selection", "screen share")
-        # Do not tear down the virtual keyboard while Fuzzel is synchronously asking Sway to
-        # issue the activation token for the Return serial.
-        self.start("confirm-menu", ["wtype", "-k", "Return", "-s", "1500"])
+        self.confirm_filtered_menu(launcher)
         marker = self.out / "02-menu-exec.json"
         def mapped():
             if marker.exists():
@@ -350,6 +384,8 @@ class Smoke:
         except Exception:
             (self.out / "02-launch-failure.json").write_text(json.dumps(
                 {"fuzzel_pid": launcher.pid, "fuzzel_status": launcher.poll(),
+                 "fuzzel_recorded_launch": fuzzel_recorded_launch(),
+                 "selected_command_observed": marker.exists(),
                  "tree": self.swipe("-t", "get_tree")}, indent=2))
             self.shot("02-launch-failure")
             console = self.out / "02-gpui-stderr.log"
@@ -478,6 +514,9 @@ class Smoke:
             except sp.TimeoutExpired:
                 p.kill()
                 p.wait(2)
+            # Close only after termination: EOF is the confirmation trigger for the menu keyboard.
+            if p.stdin and not p.stdin.closed:
+                p.stdin.close()
         if self.pointer:
             self.pointer.close()
 

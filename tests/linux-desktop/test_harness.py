@@ -12,7 +12,7 @@ from pathlib import Path
 
 from observe_launch import observe, startup_stderr
 from pointer import keep_pointer
-from smoke import label
+from smoke import Smoke, filtered_menu_result, fuzzel_recorded_launch, label
 
 
 def pack(*args):
@@ -30,6 +30,43 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(label(text, "start sharing", (0, 700, 400, 960)), (160, 849))
         self.assertIsNone(label(text, "stop sharing"))
         self.assertIsNone(label([text[0], text[3]], "start sharing"))
+
+    def test_only_a_filtered_result_below_the_query_can_approve_return(self):
+        prompt = [("applications", 0, 10, 80, 20), ("screen", 85, 11, 120, 20),
+                  ("share", 125, 11, 155, 20)]
+        result = [("screen", 5, 28, 40, 39), ("share", 45, 28, 75, 39)]
+        self.assertIsNone(filtered_menu_result(prompt))
+        self.assertIsNone(filtered_menu_result([prompt[0], *result]))
+        self.assertIsNotNone(filtered_menu_result([*prompt, *result]))
+
+    def test_search_and_return_share_one_keyboard_at_the_observed_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            test = object.__new__(Smoke)
+            test.out = Path(directory)
+            test.shot = Mock()
+            keyboard, menu = Mock(), Mock()
+            keyboard.poll.return_value = menu.poll.return_value = None
+            test.start = Mock(return_value=keyboard)
+            rows = [("applications", 0, 10, 80, 20), ("screen", 85, 11, 120, 20),
+                    ("share", 125, 11, 155, 20), ("screen", 5, 28, 40, 39), ("share", 45, 28, 75, 39)]
+            def observe(_):
+                keyboard.stdin.close.assert_not_called()  # Return blocked while reading menu pixels
+                return rows
+            with patch("smoke.words", side_effect=observe), patch("smoke.Image.open"):
+                test.confirm_filtered_menu(menu)
+            test.start.assert_called_once()
+            _, args = test.start.call_args.args
+            self.assertEqual(args[args.index("Screen Share")+1:args.index("Return")+1], ["-", "-k", "Return"])
+            keyboard.stdin.close.assert_called_once_with()
+
+    def test_popularity_cache_only_reports_a_real_positive_screen_share_entry(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"XDG_CACHE_HOME": directory}):
+            p = Path(directory) / "fuzzel"
+            self.assertFalse(fuzzel_recorded_launch())
+            p.write_text("Other app|2\nScreen Share|0\n")
+            self.assertFalse(fuzzel_recorded_launch())
+            p.write_text("Screen Share|1\n")
+            self.assertTrue(fuzzel_recorded_launch())
 
     def test_menu_observer_preserves_selected_command_and_observes_real_exit(self):
         with tempfile.TemporaryDirectory() as directory:
