@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 
 from gi.repository import Gio
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageFilter, ImageOps
 from pointer import keep_pointer
 
 
@@ -68,17 +68,22 @@ def listeners():
     return found
 
 
-def words(img):
+def words(img, *, local=False, psm=11):
     """Read real pixels. Scale small GPUI labels; map Tesseract boxes back to seat coordinates."""
     grey = ImageOps.grayscale(img)
-    # Uniformly invert only a dark background. Tesseract can handle light/dark mixed controls.
-    if grey.resize((1, 1)).getpixel((0, 0)) < 128:
-        grey = ImageOps.invert(grey)
-    grey = ImageOps.autocontrast(grey, cutoff=0).resize((grey.width * 2, grey.height * 2),
-                                                        Image.Resampling.LANCZOS)
+    if local:
+        # A light primary button can sit on a nearly black pane. Estimate the local fill:
+        # both dark-on-light and light-on-dark letters then become ink on a white page.
+        fill = grey.filter(ImageFilter.MedianFilter(5))
+        grey = ImageChops.difference(grey, fill).point(lambda d: 255 - min(255, max(0, d-5)*5))
+    else:
+        if grey.resize((1, 1)).getpixel((0, 0)) < 128:
+            grey = ImageOps.invert(grey)
+        grey = ImageOps.autocontrast(grey, cutoff=0)
+    grey = grey.resize((grey.width * 2, grey.height * 2), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     grey.save(buf, format="PNG")
-    tsv = run("tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11", "tsv",
+    tsv = run("tesseract", "stdin", "stdout", "-l", "eng", "--psm", str(psm), "tsv",
               input=buf.getvalue(), timeout=25).decode("utf-8", errors="replace")
     found = []
     for r in csv.DictReader(tsv.splitlines(), delimiter="\t", quoting=csv.QUOTE_NONE):
@@ -105,6 +110,32 @@ def label(rows, phrase, region=None):
                 not region or region[0] <= cx < region[2] and region[1] <= cy < region[3]):
             return round(cx), round(cy)
     return None
+
+
+def rendered_label(img, phrase, region=None, *, footer=False):
+    """Return the OCR box in compositor coordinates. Never click an assumed button center."""
+    x, y, right, bottom = map(int, region or (0, 0, img.width, img.height))
+    crop = img.crop((x, y, right, bottom))
+    attempts = []
+    # The fixed private 1440x960 fixture has one action in its bottom-left source footer.
+    # Read that control as a single line, not sparse text in the whole mixed-polarity pane.
+    # Other panels, e.g. the Admit button, can also mix light and dark surfaces.
+    for local, psm in ((False, 7 if footer else 11), (True, 11)):
+        rows = words(crop, local=local, psm=psm)
+        tokens = [w[0] for w in rows]
+        attempts.append(" ".join(tokens))
+        if footer and tokens != phrase.lower().split():
+            continue  # "Apply settings to start" or longer explanatory text isn't this action
+        point = label(rows, phrase)
+        if point is not None:
+            return (point[0]+x, point[1]+y), attempts
+    return None, attempts
+
+
+def source_footer(width, height):
+    # This matches the visible source panel footer of the full-size test toplevel. The
+    # caller still requires the exact text *and* its OCR glyph bounds, not a magic click.
+    return 0, round(height*.90), round(width*.28), height
 
 
 def filtered_menu_result(rows):
@@ -171,17 +202,14 @@ class Smoke:
         run("grim", "-o", "HEADLESS-1", str(path))
         return path
 
-    def see(self, name, phrase, region=None, seconds=26):
+    def see(self, name, phrase, region=None, seconds=26, *, footer=False):
         def probe():
             file = self.shot(name)
             with Image.open(file) as im:
-                if region:
-                    x, y, right, bottom = map(int, region)
-                    w = [(t, a+x, b+y, c+x, d+y) for t, a, b, c, d in words(im.crop((x, y, right, bottom)))]
-                else:
-                    w = words(im)
-            (self.out / f"{name}.txt").write_text(" ".join(row[0] for row in w) + "\n")
-            return label(w, phrase, region)
+                point, attempts = rendered_label(im, phrase, source_footer(*im.size) if footer else region,
+                                                 footer=footer)
+            (self.out / f"{name}.txt").write_text("\n".join(attempts) + "\n")
+            return point
         return wait("visible '" + phrase + "'", probe, seconds)
 
     def click(self, xy):
@@ -297,7 +325,7 @@ class Smoke:
         return wait(f"actual slurp picker #{i}", pid, 28)
 
     def presses_start(self, name):
-        self.click(self.see(name, "start sharing", (0, SIZE[1]*.5, SIZE[0]*.36, SIZE[1])))
+        self.click(self.see(name, "start sharing", footer=True))
 
     def helpers(self):
         expected = os.fsencode(self.app.parent / "linux_host/desktop_bridge.py")
@@ -437,7 +465,7 @@ class Smoke:
         self.presses_start("05-retry")
         self.pick(2)
         self.click((SIZE[0] // 2, SIZE[1] // 2))
-        self.see("06-live", "stop sharing", (0, SIZE[1]*.5, SIZE[0]*.36, SIZE[1]))
+        self.see("06-live", "stop sharing", footer=True)
         self.click(self.see("06-link", "copy", (SIZE[0]*.3, 0, SIZE[0], SIZE[1]/2)))
         uri = run("wl-paste", "--no-newline", timeout=5).decode()
         assert uri == "http://127.0.0.1:7800/", "Clipboard did not contain actual loopback viewer URL"
@@ -462,7 +490,7 @@ class Smoke:
         assert workers
         nodes = self.video_nodes() - baseline
         closed_before = self.monitor_members.count("Session.Close")
-        self.click(self.see("08-stop", "stop sharing", (0, SIZE[1]*.5, SIZE[0]*.36, SIZE[1])))
+        self.click(self.see("08-stop", "stop sharing", footer=True))
         self.no_share(workers, nodes, closed_before)
         self.see("09-stopped", "not sharing")
         assert self.tree(), "Stop must not close the window"
@@ -475,7 +503,7 @@ class Smoke:
         self.presses_start("10-restart")
         self.pick(3)
         self.click((SIZE[0] // 2, SIZE[1] // 2))
-        self.see("10-live-again", "stop sharing", (0, SIZE[1]*.5, SIZE[0]*.36, SIZE[1]))
+        self.see("10-live-again", "stop sharing", footer=True)
         workers = self.helpers()
         assert workers and listeners() == ["0100007F"] and self.tree()["focused"]
         nodes = self.video_nodes() - baseline

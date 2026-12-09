@@ -10,9 +10,11 @@ import unittest
 from unittest.mock import Mock, patch
 from pathlib import Path
 
+from PIL import Image, ImageDraw
+
 from observe_launch import observe, startup_stderr
 from pointer import keep_pointer
-from smoke import Smoke, filtered_menu_result, fuzzel_recorded_launch, label
+from smoke import Smoke, filtered_menu_result, fuzzel_recorded_launch, label, rendered_label, source_footer
 
 
 def pack(*args):
@@ -67,6 +69,29 @@ class HarnessTests(unittest.TestCase):
             self.assertFalse(fuzzel_recorded_launch())
             p.write_text("Screen Share|1\n")
             self.assertTrue(fuzzel_recorded_launch())
+
+    def test_source_action_is_read_from_real_mixed_polarity_ci_pixels(self):
+        # Lossless left/lower crop of 02-start-window.png, Actions 48254782458,
+        # at (0,480) in the actual 1440x960 Sway output. No private screen, no captures.
+        with Image.open(Path(__file__).parent / "fixtures/start-footer-noble.png") as crop:
+            im = Image.new("RGB", (1440, 960), "#252525")
+            im.paste(crop, (0, 480))
+        region = source_footer(*im.size)
+        point, _ = rendered_label(im, "start sharing", region, footer=True)
+        self.assertIsNotNone(point)
+        self.assertTrue(150 < point[0] < 255 and 905 < point[1] < 932, point)
+        # Wrong state must not click the start button. An identically printed label higher
+        # on the page cannot serve as a substitute for a missing footer action either.
+        self.assertIsNone(rendered_label(im, "stop sharing", region, footer=True)[0])
+        im.paste(im.crop((70, 905, 330, 932)), (70, 145))
+        ImageDraw.Draw(im).rectangle((70, 905, 330, 932), fill=im.getpixel((70, 916)))
+        self.assertIsNone(rendered_label(im, "start sharing", region, footer=True)[0])
+
+    def test_mixed_button_ink_can_be_read_in_a_large_dark_panel(self):
+        with Image.open(Path(__file__).parent / "fixtures/start-footer-noble.png") as crop:
+            point, _ = rendered_label(crop, "start sharing")
+        self.assertIsNotNone(point)
+        self.assertTrue(150 < point[0] < 255 and 425 < point[1] < 452, point)
 
     def test_menu_observer_preserves_selected_command_and_observes_real_exit(self):
         with tempfile.TemporaryDirectory() as directory:
