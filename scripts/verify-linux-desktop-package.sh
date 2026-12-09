@@ -138,6 +138,11 @@ apt-get install -y --no-install-recommends \
   xdg-desktop-portal-wlr pipewire-bin wireplumber wtype procps \
   ca-certificates curl patch gcc libc6-dev pkg-config meson ninja-build libwayland-dev wayland-protocols \
   libpipewire-0.3-dev libinih-dev libgbm-dev libdrm-dev libsystemd-dev
+# Check real-pixel OCR regressions under the same Tesseract as the live driver.
+as_desktop_user /usr/bin/python3 -B -m unittest discover -s "$root/tests/linux-desktop" \
+  -p 'test_harness.py' -v > "$proof/harness-tests.log" 2>&1 || {
+  cat "$proof/harness-tests.log" >&2; exit 1;
+}
 # Ubuntu Noble's stock xdpw rejects Sway's device-free pixman output after chooser approval.
 # Build only the isolated test backend; do not replace the distro's portal or package it.
 bash "$root/scripts/build-ci-wlr-portal.sh" "$job/test-portal" > "$proof/test-portal-build.log" 2>&1 || {

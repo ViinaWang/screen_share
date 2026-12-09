@@ -67,11 +67,13 @@ Video uses WebRTC in addition to that signaling connection; the app does not man
 
 ## Release acceptance
 
-The headless package gate must install the built archive, launch the actual menu entry in a private
-Wayland session, exercise start/cancel/link/stop/window close, and remove the package. The Python
-bridge tests pair the real authenticated Rust server/Viewer and native publisher with a synthetic
-capture source; CI also covers the Windows build. These checks do not certify a physical Hyprland
-desktop, native GPU performance, or the other machine's certificate/firewall setup.
+The headless package gate installs both the Debian package and the no-sudo archive, launches each
+actual menu entry in a private Wayland session, and exercises start/cancel/link/stop/window close.
+It verifies no video offer before clicking the matched **Admit** row, two decoded WebRTC views of
+the real desktop across a theme change, and that **Remove** ends the viewer's media and requires
+fresh admission. This gate uses a native loopback receiver; separate CI checks cover the browser
+Viewer and Windows build. These checks do not certify a physical Hyprland desktop, native GPU
+performance, or the other machine's certificate/firewall setup.
 
 Before declaring a stable build, on a real Hyprland host and a second private LAN machine:
 

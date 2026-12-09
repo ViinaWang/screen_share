@@ -2,11 +2,50 @@
 import asyncio
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
 import aiohttp
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
+from aiortc.mediastreams import MediaStreamError
+from PIL import Image, ImageStat
+
+
+def write_atomic(path, text):
+    tmp = path.with_name("." + path.name)
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
+async def frame_with_luma(video, path, expected):
+    while True:
+        frame = await video.recv()
+        image = frame.to_image()
+        grey = image.convert("L")
+        low, high = grey.getextrema()
+        luma = ImageStat.Stat(grey.resize((64, 40), Image.Resampling.BOX)).mean[0]
+        if high-low < 40 or frame.pts is None or not expected(luma):
+            continue
+        # Atomic rename: the UI driver OCRs actual decoded pixels, not a local screenshot.
+        tmp = path.with_name("." + path.name)
+        image.save(tmp, format="PNG")
+        tmp.replace(path)
+        return {"width": image.width, "height": image.height, "pts": frame.pts, "luma": luma}
+
+
+async def wait_media_end(video):
+    while True:
+        try:
+            await video.recv()
+        except MediaStreamError:
+            assert video.readyState == "ended"
+            return
+
+
+async def wait_marker(path):
+    while not path.exists():
+        await asyncio.sleep(.05)
 
 
 async def run(out):
@@ -20,9 +59,10 @@ async def run(out):
             while True:
                 msg = await sock.receive_json()
                 if msg["type"] == "welcome":
-                    assert msg["viewerId"]
+                    viewer_id = msg["viewerId"]
+                    assert isinstance(viewer_id, str) and re.fullmatch(r"v[0-9]+", viewer_id)
                     await sock.send_json({"type": "requestOffer"})
-                    (out / "viewer-waiting").touch()
+                    write_atomic(out / "viewer-waiting", viewer_id + "\n")
                 elif msg["type"] == "error":
                     raise RuntimeError(msg.get("code", "signaling error"))
                 elif msg["type"] == "offer":
@@ -33,20 +73,22 @@ async def run(out):
                     await sock.send_json({"type": "answer", "sdp": pc.localDescription.sdp})
                     break
             video = await asyncio.wait_for(track, 8)
-            for _ in range(45):
-                frame = (await asyncio.wait_for(video.recv(), 15)).to_image()
-                if max(high - low for low, high in frame.getextrema()) < 40:
-                    continue
-                # Atomic rename: the UI driver OCRs the *received* image, not the local screenshot.
-                tmp = out / ".received-frame.png"
-                frame.save(tmp); tmp.replace(out / "received-frame.png")
-                (out / "receiver.json").write_text(json.dumps({"decoded": True, "width": frame.width,
-                                                               "height": frame.height}) + "\n")
-                # Stay connected until signaled to leave/stop. Close/error is also expected.
-                async for _ in sock:
-                    pass
-                return
-            raise RuntimeError("Only flat frames received")
+            dark = await asyncio.wait_for(
+                frame_with_luma(video, out / "received-frame.png", lambda luma: luma < 95), 32)
+            light = await asyncio.wait_for(
+                frame_with_luma(video, out / "received-light-frame.png", lambda luma: luma > 165), 40)
+            write_atomic(out / "receiver.json", json.dumps({"frames": [dark, light]}) + "\n")
+            # aiortc reports the track ended after remote RTCP BYE / transport disconnect.
+            # A stalled video or a test-side call to close the track does not pass.
+            await asyncio.wait_for(wait_media_end(video), 55)
+            (out / "viewer-ended").touch()
+            await asyncio.wait_for(wait_marker(out / "viewer-request-again"), 30)
+            await sock.send_json({"type": "requestOffer"})
+            (out / "viewer-retrying").touch()
+            async for message in sock:
+                if message.type == aiohttp.WSMsgType.TEXT and message.json().get("type") == "offer":
+                    (out / "viewer-reoffered").touch()
+                    raise RuntimeError("A removed viewer received a fresh offer without approval")
     finally:
         await pc.close()
 
@@ -54,4 +96,4 @@ async def run(out):
 if __name__ == "__main__":
     if os.environ.get("WLR_BACKENDS") != "headless" or "DISPLAY" in os.environ:
         raise SystemExit("Private headless smoke session required")
-    asyncio.run(asyncio.wait_for(run(Path(sys.argv[1])), 120))
+    asyncio.run(asyncio.wait_for(run(Path(sys.argv[1])), 200))

@@ -99,7 +99,7 @@ def words(img, *, local=False, psm=11):
     return found
 
 
-def label(rows, phrase, region=None):
+def matching_text(rows, phrase):
     tokens = phrase.lower().split()
     for pos in range(len(rows) - len(tokens) + 1):
         group = rows[pos:pos + len(tokens)]
@@ -107,10 +107,20 @@ def label(rows, phrase, region=None):
             continue
         x0, y0 = min(w[1] for w in group), min(w[2] for w in group)
         x1, y1 = max(w[3] for w in group), max(w[4] for w in group)
-        cx, cy = (x0+x1)/2, (y0+y1)/2
+        if y1-y0 <= max(w[4]-w[2] for w in group)*1.9:
+            yield x0, y0, x1, y1
+
+
+def center(box):
+    x, y, r, b = box
+    return (x+r)/2, (y+b)/2
+
+
+def label(rows, phrase, region=None):
+    for box in matching_text(rows, phrase):
+        cx, cy = center(box)
         # Do not click a copy of this phrase in an explanatory paragraph on another line.
-        if y1-y0 <= max(w[4]-w[2] for w in group)*1.9 and (
-                not region or region[0] <= cx < region[2] and region[1] <= cy < region[3]):
+        if not region or region[0] <= cx < region[2] and region[1] <= cy < region[3]:
             return round(cx), round(cy)
     return None
 
@@ -132,6 +142,67 @@ def rendered_label(img, phrase, region=None, *, footer=False):
         point = label(rows, phrase)
         if point is not None:
             return (point[0]+x, point[1]+y), attempts
+    return None, attempts
+
+
+def rendered_viewer_action(img, viewer_id, action):
+    """Find the visible decision on this peer's row in the private, dark-themed fixture."""
+    if not re.fullmatch(r"v[0-9]+", viewer_id) or action not in ("admit", "remove"):
+        raise ValueError("Test requires a real viewer ID and a known action")
+    x, y = round(img.width*.28), round(img.height*.145)
+    pane = img.crop((x, y, img.width, round(img.height*.82)))
+    rows = words(pane)
+    attempts = [" ".join(w[0] for w in rows)]
+    waiting = "waiting for admission" if action == "admit" else "admitted"
+    peer_rows = []
+    for peer in matching_text(rows, f"viewer id {viewer_id}"):
+        _, cy = center(peer)
+        def same_row(box):
+            return abs(center(box)[1]-cy) <= max(4, (peer[3]-peer[1])*.55)
+        for state in matching_text(rows, waiting):
+            if state[0] <= peer[2] or not same_row(state):
+                continue
+            for remove in matching_text(rows, "remove"):
+                if remove[0] > state[2] and same_row(remove):
+                    peer_rows.append((state, remove))
+    if len(peer_rows) != 1:
+        return None, attempts
+    state, remove = peer_rows[0]
+    if action == "remove":
+        cx, cy = center(remove)
+        return (round(x+cx), round(y+cy)), attempts
+
+    # In the dark pane the primary button is light. Scanning the whole pane
+    # inverts its letters; neither accepting partial OCR nor guessing its
+    # position would prove a genuine decision. Use its actual fill and then
+    # require exactly one independently read word inside its visible interior.
+    cy = center(remove)[1]
+    half_height = max(12, round((remove[3]-remove[1])*1.5))
+    bx, by = round(state[2])+2, round(cy)-half_height
+    br = round(remove[0])-2
+    if br-bx < 26:
+        return None, attempts
+    band = pane.crop((bx, by, br, round(cy)+half_height))
+    bright = ImageOps.grayscale(band).point(lambda p: 255 if p >= 180 else 0)
+    bounds = bright.getbbox()
+    if not bounds:
+        return None, attempts
+    left, top, right, bottom = bounds
+    w, h = right-left, bottom-top
+    if w < 26 or h < 14 or not 1.4 <= w/h <= 4:
+        return None, attempts
+    if bright.crop(bounds).histogram()[255] < w*h*.6:
+        return None, attempts
+    # Exclude the rounded corners without clipping the printed Admit label.
+    inset = 2
+    button = band.crop((left+inset, top+inset, right-inset, bottom-inset))
+    for psm in (8, 7, 13):
+        ink = words(button, psm=psm)
+        tokens = [r[0] for r in ink]
+        attempts.append(f"primary button psm {psm}: " + " ".join(tokens))
+        if tokens == ["admit"]:
+            cx, cy = center(ink[0][1:])
+            return (round(x+bx+left+inset+cx), round(y+by+top+inset+cy)), attempts
     return None, attempts
 
 
@@ -242,12 +313,23 @@ class Smoke:
             return point
         return wait("visible '" + phrase + "'", probe, seconds)
 
-    def click(self, xy):
+    def see_viewer_action(self, name, viewer_id, action):
+        def probe():
+            with Image.open(self.shot(name)) as im:
+                point, attempts = rendered_viewer_action(im, viewer_id, action)
+            (self.out / f"{name}.txt").write_text("\n".join(attempts) + "\n")
+            return point
+        return wait(f"visible {action} for viewer {viewer_id}", probe, 26)
+
+    def hover(self, xy):
         # This is a fresh private seat on a single synthetic output, never an external host.
         x, y = xy
         reply = self.swipe(f"seat seat0 cursor set {x} {y}")
         assert reply[0]["success"]
         run("wlrctl", "pointer", "move", "1", "0")  # dispatch enter at the warped position
+
+    def click(self, xy):
+        self.hover(xy)
         run("wlrctl", "pointer", "click")
         time.sleep(.18)
 
@@ -547,16 +629,79 @@ class Smoke:
         self.log("PASS: real picker grant → native publisher → URL copied via Wayland clipboard → packaged Viewer HTML.")
         receiver = self.start("receiver", [sys.executable, "-B", str(Path(__file__).with_name("receiver.py")),
                                            str(self.out)])
-        wait("viewer welcomed", lambda: (self.out / "viewer-waiting").exists())
-        admit = self.see("07-pending-viewer", "admit", (SIZE[0]*.25, 0, SIZE[0], SIZE[1]*.8))
+        def wait_receiver(name, filename, seconds=26, *, refresh=()):
+            path = self.out / filename
+            phase = 0
+            tick = 0
+            deadline = time.monotonic()+seconds
+            def probe():
+                nonlocal phase, tick
+                if receiver.poll() is not None:
+                    log = (self.out / "receiver.log").read_text(errors="replace")
+                    raise RuntimeError(f"Viewer exited before {name}: {log[-2000:]}")
+                if path.exists():
+                    return path
+                if refresh and tick <= time.monotonic() < deadline:
+                    self.hover(refresh[phase % len(refresh)])
+                    phase += 1
+                    tick = time.monotonic()+.4
+            return wait(name, probe, seconds)
+
+        def visible_hover_targets(theme):
+            # wlroots captures on damage; aiortc needs subsequent RTP timestamps to
+            # release frames. Passive hover redraws two *visible* GPUI controls without
+            # opening a link or pressing Stop. An idle desktop isn't a stalled peer.
+            return (self.see(f"07-{theme}-hover-qr", "qr", (SIZE[0]*.75, SIZE[1]*.12, SIZE[0], SIZE[1]*.29)),
+                    self.see(f"07-{theme}-hover-stop", "stop sharing", footer=True))
+
+        def check_theme_frame(path, theme):
+            with Image.open(path) as im:
+                assert label(words(im), "viewer link"), "Remote frame did not contain the desktop app"
+                bar = (im.width*.85, 0, im.width, im.height/30)
+                assert rendered_label(im, theme, bar)[0], f"Decoded frame did not show the {theme} theme"
+
+        viewer_id = wait_receiver("viewer welcomed", "viewer-waiting").read_text().strip()
+        self.see_viewer_action("07-pending-viewer", viewer_id, "admit")
         time.sleep(3)  # keep the viewer waiting while the peer is actively requesting an offer
+        # Re-read the same pending row before clicking, never a position from an old image.
+        admit = self.see_viewer_action("07-pending-viewer", viewer_id, "admit")
         assert receiver.poll() is None and not (self.out / "viewer-offered").exists()
         assert not (self.out / "received-frame.png").exists()
         self.click(admit)
-        wait("decoded video frame after clicking Admit", lambda: (self.out / "receiver.json").exists(), 40)
-        with Image.open(self.out / "received-frame.png") as im:
-            assert label(words(im), "viewer link"), "Remote frame did not contain the desktop rendered by the app"
+        dark = wait_receiver("decoded video after clicking Admit", "received-frame.png", 40,
+                             refresh=visible_hover_targets("dark"))
+        check_theme_frame(dark, "dark")
         self.log("PASS: waiting viewer got no offer; admitted via desktop UI; decoded WebRTC video contained the GPUI Viewer link label.")
+
+        # A real, visible compositor change. A poster, cached frame, or repeating black
+        # video cannot satisfy both captures. No receiver command injects video or input.
+        titlebar = (SIZE[0]*.85, 0, SIZE[0], 32)
+        self.click(self.see("07-dark-theme", "dark", titlebar))
+        self.see("07-light-theme", "light", titlebar)
+        info_file = wait_receiver("decoded changed desktop after switching themes", "receiver.json", 28,
+                                  refresh=visible_hover_targets("light"))
+        before, after = json.loads(info_file.read_text())["frames"]
+        assert (before["width"], before["height"]) == (after["width"], after["height"])
+        assert after["pts"] > before["pts"] and after["luma"] - before["luma"] > 100
+        check_theme_frame(self.out / "received-light-frame.png", "light")
+        self.log("PASS: switching the real GPUI theme changed the decoded compositor image at a later video timestamp.")
+
+        self.click(self.see("07-restore-theme", "light", titlebar))
+        self.see("07-theme-restored", "dark", titlebar)
+        remove = self.see_viewer_action("07-admitted-viewer", viewer_id, "remove")
+        assert receiver.poll() is None and not (self.out / "viewer-ended").exists()
+        self.click(remove)
+        self.see("07-removed-viewer", "no viewers yet")
+        wait_receiver("remote video ended after clicking Remove", "viewer-ended", 22)
+        assert listeners() == ["0100007F"], "Removing a viewer must leave the share running"
+        # Ask again over the existing signaling connection: the same peer must be waiting,
+        # not silently readmitted. Leave this unadmitted peer connected for the Stop check.
+        (self.out / "viewer-request-again").touch()
+        wait_receiver("removed peer requested a new offer", "viewer-retrying")
+        self.see_viewer_action("07-viewer-needs-fresh-admit", viewer_id, "admit")
+        time.sleep(3)
+        assert receiver.poll() is None and not (self.out / "viewer-reoffered").exists()
+        self.log("PASS: Remove ended the remote media, and the same peer needed fresh admission without stopping the share.")
         workers = self.helpers()
         assert workers
         nodes = self.video_nodes() - baseline
@@ -565,7 +710,7 @@ class Smoke:
         self.no_share(workers, nodes, closed_before)
         self.see("09-stopped", "not sharing")
         assert self.tree(), "Stop must not close the window"
-        # Some receivers see abrupt WS close: only the decoded frame is used to certify playback.
+        # Abrupt WS close until Stop is expected; media end after Remove was checked separately.
         if receiver.poll() is None:
             receiver.terminate(); receiver.wait(4)
         self.log("PASS: Stop removed listener and worker while keeping the desktop window open.")

@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 from observe_launch import observe, startup_stderr
 from pointer import keep_pointer
 from smoke import (Smoke, SEAT_HOLD_MS, filtered_menu_result, fuzzel_recorded_launch, install_private_chooser,
-                   label, portal_choice_row, rendered_label, source_footer, words)
+                   label, portal_choice_row, rendered_label, rendered_viewer_action, source_footer, words)
 
 
 def pack(*args):
@@ -95,6 +95,37 @@ class HarnessTests(unittest.TestCase):
             point, _ = rendered_label(crop, "start sharing")
         self.assertIsNotNone(point)
         self.assertTrue(150 < point[0] < 255 and 425 < point[1] < 452, point)
+
+    def test_admit_reads_real_primary_button_only_in_the_requested_waiting_row(self):
+        # Lossless crop at (408,322) from identical 07-pending-viewer.png files in
+        # Actions 48282328519 and 48282340994 at 3831fb9, not a personal desktop.
+        with Image.open(Path(__file__).parent / "fixtures/pending-viewer-noble.png") as crop:
+            im = Image.new("RGB", (1440, 960), "#252525")
+            im.paste(crop, (408, 322))
+        point, evidence = rendered_viewer_action(im, "v2", "admit")
+        self.assertIsNotNone(point, evidence)
+        self.assertTrue(1272 < point[0] < 1319 and 334 < point[1] < 354, point)
+        self.assertIsNone(rendered_viewer_action(im, "v3", "admit")[0])
+        self.assertIsNone(rendered_viewer_action(im, "v2", "remove")[0])
+
+        # One legit-looking label on another row cannot substitute for a missing
+        # decision here. The half-occluded actual light button must fail closed.
+        im.paste(im.crop((1265, 331, 1325, 357)), (1265, 389))
+        ImageDraw.Draw(im).rectangle((1273, 334, 1300, 353), fill="#f2f2f2")
+        self.assertIsNone(rendered_viewer_action(im, "v2", "admit")[0])
+
+    def test_remove_requires_the_admitted_status_and_same_viewer_row(self):
+        im = Image.new("RGB", (1440, 960), "#252525")
+        draw = ImageDraw.Draw(im)
+        font = ImageFont.truetype("DejaVuSans.ttf", 15)
+        draw.text((420, 330), "Viewer ID: v2", fill="#f2f2f2", font=font)
+        draw.text((1251, 330), "Admitted", fill="#64e388", font=font)
+        draw.text((1340, 330), "Remove", fill="#f2f2f2", font=font)
+        point, evidence = rendered_viewer_action(im, "v2", "remove")
+        self.assertIsNotNone(point, evidence)
+        self.assertTrue(1340 < point[0] < 1404 and 331 < point[1] < 348, point)
+        self.assertIsNone(rendered_viewer_action(im, "v3", "remove")[0])
+        self.assertIsNone(rendered_viewer_action(im, "v2", "admit")[0])
 
     def test_portal_offers_the_visible_source_below_its_own_prompt(self):
         # Synthetic visual unit (not a real portal run): same font/size as the private picker.
