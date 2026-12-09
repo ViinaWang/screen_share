@@ -527,6 +527,26 @@ class Smoke:
                 if obj.get("type") == "PipeWire:Interface:Node"
                 and obj.get("info", {}).get("props", {}).get("media.class", "").startswith("Video/Source")}
 
+    def reopened_share(self, baseline):
+        """Observe the authenticated second share, not a button we won't click."""
+        if self.monitor_members.count("ScreenCast.OpenPipeWireRemote") != 2 or listeners() != ["0100007F"]:
+            return None
+        window = self.tree()
+        if not window or window.get("pid") != self.app_pid:
+            return None
+        workers = self.helpers()
+        nodes = self.video_nodes() - baseline
+        if not workers or not nodes:
+            return None
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/api/info", timeout=2) as response:
+                info = json.load(response)
+        except (OSError, ValueError):
+            return None
+        if info.get("publisherConnected") is not True or info.get("share", {}).get("state") != "live":
+            return None
+        return window["id"], workers, nodes
+
     def no_share(self, workers, nodes=None, closed_before=None):
         wait("listener closed + all prior capture workers exited",
              lambda: not listeners() and not any(pid_alive(p) for p in workers), 15)
@@ -749,15 +769,30 @@ class Smoke:
         self.presses_start("10-restart")
         picker = self.pick(3)
         self.decide_picker(3, picker, "Return")
-        self.see("10-live-again", "stop sharing", footer=True)
-        workers = self.helpers()
-        assert workers and listeners() == ["0100007F"] and self.tree()["focused"]
-        nodes = self.video_nodes() - baseline
+        con_id, workers, nodes = wait("second portal grant, fresh video source and live loopback publisher",
+                                      lambda: self.reopened_share(baseline), 26)
+        self.shot("10-live-again")
+        (self.out / "10-live-again.json").write_text(json.dumps({
+            "publisherConnected": True, "state": "live", "portalGrants": 2, "container": con_id,
+            "workerPids": sorted(workers), "videoNodeSerials": sorted(nodes),
+        }) + "\n")
+        self.log("PASS: restarting through the picker opened a fresh PipeWire source and live native publisher.")
         closed_before = self.monitor_members.count("Session.Close")
-        run("wtype", "-M", "alt", "-k", "F4", "-m", "alt")  # compositor sends xdg_toplevel.close
-        wait("app exited after closing window", lambda: not pid_alive(self.app_pid), 15)
+        assert type(con_id) is int and con_id > 0
+        # Sway's window close command sends xdg_toplevel.close to this identified
+        # app (the same action as its Alt+F4 binding); it does not signal the process.
+        reply = self.swipe(f"[con_id={con_id}] kill")
+        assert reply == [{"success": True}], reply
+        def closed():
+            if pid_alive(self.app_pid) or self.tree() is not None:
+                return False
+            status = json.loads(marker.read_text())
+            if status.get("stage") != "exited":
+                return False
+            assert (status["pid"], status["code"]) == (self.app_pid, 0), status
+            return True
+        wait("installed app exited cleanly after native window close", closed, 15)
         self.no_share(workers, nodes, closed_before)
-        assert self.tree() is None
         assert self.monitor_members.count("ScreenCast.OpenPipeWireRemote") == 2
         assert not any(x.startswith("RemoteDesktop.") for x in self.monitor_members)
         self.log("PASS: closing a live window removed the app, capture worker and listener. No RemoteDesktop requests.")

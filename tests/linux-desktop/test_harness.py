@@ -243,6 +243,25 @@ class HarnessTests(unittest.TestCase):
             startup_stderr([b"post-map text"], out, mapped, [])
             self.assertNotIn(b"post-map", out.getvalue())
 
+    def test_active_close_precheck_requires_fresh_capture_and_live_publisher(self):
+        smoke = object.__new__(Smoke)
+        smoke.app_pid = 123
+        smoke.monitor_members = ["ScreenCast.OpenPipeWireRemote"]
+        smoke.tree = Mock(return_value={"id": 20, "pid": 123})
+        smoke.helpers = Mock(return_value={124})
+        smoke.video_nodes = Mock(return_value={"51", "52"})
+        with patch("smoke.listeners", return_value=["0100007F"]), patch("smoke.urllib.request.urlopen") as open_url:
+            response = open_url.return_value.__enter__.return_value
+            self.assertIsNone(smoke.reopened_share({"51"}))  # still the first grant
+            smoke.monitor_members.append("ScreenCast.OpenPipeWireRemote")
+            self.assertIsNone(smoke.reopened_share({"51", "52"}))  # nothing new to close
+            open_url.assert_not_called()
+            response.read.return_value = '{"publisherConnected":true,"share":{"state":"offline"}}'
+            self.assertIsNone(smoke.reopened_share({"51"}))
+            response.read.return_value = '{"publisherConnected":true,"share":{"state":"live"}}'
+            self.assertEqual(smoke.reopened_share({"51"}), (20, {124}, {"52"}))
+            open_url.assert_called_with("http://127.0.0.1:7800/api/info", timeout=2)
+
     def test_private_pointer_roundtrip_with_fragmented_registry_messages(self):
         name = b"zwlr_virtual_pointer_manager_v1\0"
         buf = bytearray(msg(2, 0, pack(28, len(name)) + name + b"\0" * (-len(name) % 4) + pack(2))
