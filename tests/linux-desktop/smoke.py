@@ -146,7 +146,7 @@ def rendered_label(img, phrase, region=None, *, footer=False):
 
 
 def rendered_viewer_action(img, viewer_id, action):
-    """Find the visible decision on this peer's row in the private, dark-themed fixture."""
+    """Find the visible decision on this peer's row in the private fixture."""
     if not re.fullmatch(r"v[0-9]+", viewer_id) or action not in ("admit", "remove"):
         raise ValueError("Test requires a real viewer ID and a known action")
     x, y = round(img.width*.28), round(img.height*.145)
@@ -172,10 +172,8 @@ def rendered_viewer_action(img, viewer_id, action):
         cx, cy = center(remove)
         return (round(x+cx), round(y+cy)), attempts
 
-    # In the dark pane the primary button is light. Scanning the whole pane
-    # inverts its letters; neither accepting partial OCR nor guessing its
-    # position would prove a genuine decision. Use its actual fill and then
-    # require exactly one independently read word inside its visible interior.
+    # The primary button has the opposite polarity to the surrounding pane.
+    # Find its actual fill, then require one exact OCR word inside it.
     cy = center(remove)[1]
     half_height = max(12, round((remove[3]-remove[1])*1.5))
     bx, by = round(state[2])+2, round(cy)-half_height
@@ -183,15 +181,18 @@ def rendered_viewer_action(img, viewer_id, action):
     if br-bx < 26:
         return None, attempts
     band = pane.crop((bx, by, br, round(cy)+half_height))
-    bright = ImageOps.grayscale(band).point(lambda p: 255 if p >= 180 else 0)
-    bounds = bright.getbbox()
+    grey = ImageOps.grayscale(band)
+    if ImageOps.grayscale(pane).resize((1, 1)).getpixel((0, 0)) >= 128:
+        grey = ImageOps.invert(grey)
+    fill = grey.point(lambda p: 255 if p >= 180 else 0)
+    bounds = fill.getbbox()
     if not bounds:
         return None, attempts
     left, top, right, bottom = bounds
     w, h = right-left, bottom-top
     if w < 26 or h < 14 or not 1.4 <= w/h <= 4:
         return None, attempts
-    if bright.crop(bounds).histogram()[255] < w*h*.6:
+    if fill.crop(bounds).histogram()[255] < w*h*.6:
         return None, attempts
     # Exclude the rounded corners without clipping the printed Admit label.
     inset = 2
@@ -686,10 +687,10 @@ class Smoke:
         check_theme_frame(self.out / "received-light-frame.png", "light")
         self.log("PASS: switching the real GPUI theme changed the decoded compositor image at a later video timestamp.")
 
-        self.click(self.see("07-restore-theme", "light", titlebar))
-        self.see("07-theme-restored", "dark", titlebar)
+        # Keep the displayed theme. Cosmetic restoration isn't part of revoking a viewer.
         remove = self.see_viewer_action("07-admitted-viewer", viewer_id, "remove")
         assert receiver.poll() is None and not (self.out / "viewer-ended").exists()
+        (self.out / "viewer-removing").touch()
         self.click(remove)
         self.see("07-removed-viewer", "no viewers yet")
         wait_receiver("remote video ended after clicking Remove", "viewer-ended", 22)
@@ -706,7 +707,10 @@ class Smoke:
         assert workers
         nodes = self.video_nodes() - baseline
         closed_before = self.monitor_members.count("Session.Close")
-        self.click(self.see("08-stop", "stop sharing", footer=True))
+        stop = self.see("08-stop", "stop sharing", footer=True)
+        assert receiver.poll() is None, "Waiting viewer left before Stop"
+        (self.out / "viewer-stopping").touch()
+        self.click(stop)
         self.no_share(workers, nodes, closed_before)
         self.see("09-stopped", "not sharing")
         assert self.tree(), "Stop must not close the window"

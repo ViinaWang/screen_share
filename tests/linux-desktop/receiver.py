@@ -48,6 +48,21 @@ async def wait_marker(path):
         await asyncio.sleep(.05)
 
 
+async def watch_signaling(sock, out):
+    # Keep receiving while video runs: aiohttp processes PONG in receive().
+    # A heartbeat timeout must not look like a successful Remove.
+    async for message in sock:
+        if message.type == aiohttp.WSMsgType.TEXT:
+            data = message.json()
+            if data.get("type") == "offer":
+                (out / "viewer-reoffered").touch()
+                raise RuntimeError("A viewer received an unexpected second offer")
+            if data.get("type") == "error":
+                raise RuntimeError(data.get("code", "signaling error"))
+    if not (out / "viewer-stopping").is_file():
+        raise RuntimeError("Viewer signaling closed before clicking Stop")
+
+
 async def run(out):
     pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
     track = asyncio.get_running_loop().create_future()
@@ -72,23 +87,23 @@ async def run(out):
                     await pc.setLocalDescription(await pc.createAnswer())
                     await sock.send_json({"type": "answer", "sdp": pc.localDescription.sdp})
                     break
-            video = await asyncio.wait_for(track, 8)
-            dark = await asyncio.wait_for(
-                frame_with_luma(video, out / "received-frame.png", lambda luma: luma < 95), 32)
-            light = await asyncio.wait_for(
-                frame_with_luma(video, out / "received-light-frame.png", lambda luma: luma > 165), 40)
-            write_atomic(out / "receiver.json", json.dumps({"frames": [dark, light]}) + "\n")
-            # aiortc reports the track ended after remote RTCP BYE / transport disconnect.
-            # A stalled video or a test-side call to close the track does not pass.
-            await asyncio.wait_for(wait_media_end(video), 55)
-            (out / "viewer-ended").touch()
-            await asyncio.wait_for(wait_marker(out / "viewer-request-again"), 30)
-            await sock.send_json({"type": "requestOffer"})
-            (out / "viewer-retrying").touch()
-            async for message in sock:
-                if message.type == aiohttp.WSMsgType.TEXT and message.json().get("type") == "offer":
-                    (out / "viewer-reoffered").touch()
-                    raise RuntimeError("A removed viewer received a fresh offer without approval")
+            async with asyncio.TaskGroup() as group:
+                group.create_task(watch_signaling(sock, out))
+                video = await asyncio.wait_for(track, 8)
+                dark = await asyncio.wait_for(
+                    frame_with_luma(video, out / "received-frame.png", lambda luma: luma < 95), 32)
+                light = await asyncio.wait_for(
+                    frame_with_luma(video, out / "received-light-frame.png", lambda luma: luma > 165), 40)
+                write_atomic(out / "receiver.json", json.dumps({"frames": [dark, light]}) + "\n")
+                # A stopped track is valid only after the real UI's Remove action.
+                await asyncio.wait_for(wait_media_end(video), 55)
+                if not (out / "viewer-removing").is_file():
+                    raise RuntimeError("Remote video ended before clicking Remove")
+                (out / "viewer-ended").touch()
+                await asyncio.wait_for(wait_marker(out / "viewer-request-again"), 30)
+                await sock.send_json({"type": "requestOffer"})
+                (out / "viewer-retrying").touch()
+                # The TaskGroup waits for the same socket to close after Stop.
     finally:
         await pc.close()
 

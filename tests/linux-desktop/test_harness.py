@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from observe_launch import observe, startup_stderr
 from pointer import keep_pointer
@@ -112,6 +112,18 @@ class HarnessTests(unittest.TestCase):
         # decision here. The half-occluded actual light button must fail closed.
         im.paste(im.crop((1265, 331, 1325, 357)), (1265, 389))
         ImageDraw.Draw(im).rectangle((1273, 334, 1300, 353), fill="#f2f2f2")
+        self.assertIsNone(rendered_viewer_action(im, "v2", "admit")[0])
+
+    def test_pending_row_under_light_polarity_keeps_exact_button_requirement(self):
+        # Opposite-polarity derivative of the CI crop, not a second live capture.
+        with Image.open(Path(__file__).parent / "fixtures/pending-viewer-noble.png") as crop:
+            im = Image.new("RGB", (1440, 960), "#dadada")
+            im.paste(ImageOps.invert(crop.convert("RGB")), (408, 322))
+        point, evidence = rendered_viewer_action(im, "v2", "admit")
+        self.assertIsNotNone(point, evidence)
+        self.assertTrue(1272 < point[0] < 1319 and 334 < point[1] < 354, point)
+        self.assertIsNone(rendered_viewer_action(im, "v3", "admit")[0])
+        ImageDraw.Draw(im).rectangle((1273, 334, 1300, 353), fill="#0d0d0d")
         self.assertIsNone(rendered_viewer_action(im, "v2", "admit")[0])
 
     def test_remove_requires_the_admitted_status_and_same_viewer_row(self):
