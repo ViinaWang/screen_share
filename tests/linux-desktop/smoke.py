@@ -185,7 +185,8 @@ def fuzzel_recorded_launch():
 
 
 class Smoke:
-    def __init__(self, out, desktop, app):
+    def __init__(self, out, desktop, app, portal):
+        self.test_portal = portal.resolve(strict=True)
         self.out = out
         self.desktop, self.app = desktop, app
         self.runtime = Path(os.environ["XDG_RUNTIME_DIR"])
@@ -295,14 +296,26 @@ class Smoke:
         self.start("pipewire", ["pipewire"])
         wait("private PipeWire socket", lambda: (self.runtime / "pipewire-0").is_socket())
         self.start("wireplumber", ["wireplumber"])
-        for name, dbus in (("xdg-desktop-portal-wlr", "org.freedesktop.impl.portal.desktop.wlr"),
-                           ("xdg-desktop-portal", "org.freedesktop.portal.Desktop")):
-            unit = configparser.ConfigParser(interpolation=None)
-            unit.read(f"/usr/share/dbus-1/services/{dbus}.service")
-            argv = shlex.split(unit["D-BUS Service"]["Exec"])
-            if name == "xdg-desktop-portal-wlr":
-                argv.extend(["--config", str(wlr_config)])
-            self.start(name, argv)
+        backend_name = "org.freedesktop.impl.portal.desktop.wlr"
+        backend = self.start("xdg-desktop-portal-wlr",
+                             [str(self.test_portal), "-l", "DEBUG", "--config", str(wlr_config)])
+
+        def owns_backend():
+            reply = sp.run(["gdbus", "call", "--session", "--timeout", "2",
+                            "--dest", "org.freedesktop.DBus",
+                            "--object-path", "/org/freedesktop/DBus",
+                            "--method", "org.freedesktop.DBus.GetConnectionUnixProcessID",
+                            backend_name], capture_output=True, timeout=5)
+            match = re.search(rb"uint32 (\d+)", reply.stdout)
+            return reply.returncode == 0 and match and int(match[1]) == backend.pid
+
+        # Do not let D-Bus activate the packaged/default backend before ours owns the name.
+        wait("test portal owns its private bus name", owns_backend, 18)
+        self.portal_backend_pid = backend.pid
+        assert Path(f"/proc/{backend.pid}/exe").resolve() == self.test_portal
+        unit = configparser.ConfigParser(interpolation=None)
+        unit.read("/usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service")
+        self.start("xdg-desktop-portal", shlex.split(unit["D-BUS Service"]["Exec"]))
         def portal_ready():
             p = sp.run(["gdbus", "call", "--session", "--timeout", "2", "--dest",
                         "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop",
@@ -311,12 +324,7 @@ class Smoke:
             m = re.search(rb"uint32 (\d+)", p.stdout)
             return p.returncode == 0 and m and int(m[1]) & 1
         wait("real ScreenCast monitor support", portal_ready, 25)
-        reply = run("gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
-                    "--object-path", "/org/freedesktop/DBus",
-                    "--method", "org.freedesktop.DBus.GetConnectionUnixProcessID",
-                    "org.freedesktop.impl.portal.desktop.wlr")
-        self.portal_backend_pid = int(re.search(rb"uint32 (\d+)", reply)[1])
-        assert Path(f"/proc/{self.portal_backend_pid}/exe").resolve().name == "xdg-desktop-portal-wlr"
+        assert owns_backend(), "private portal backend changed during startup"
         self.begin_observation()
 
     def begin_observation(self):

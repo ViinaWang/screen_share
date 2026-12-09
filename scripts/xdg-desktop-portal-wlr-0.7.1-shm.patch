@@ -1,0 +1,21 @@
+--- a/src/screencast/screencast.c
++++ b/src/screencast/screencast.c
+@@ -196,11 +196,15 @@
+ 	wl_display_dispatch(cast->ctx->state->wl_display);
+ 	wl_display_roundtrip(cast->ctx->state->wl_display);
+ 
+-	if (cast->screencopy_frame_info[WL_SHM].format == DRM_FORMAT_INVALID ||
+-			(cast->ctx->state->screencast_version >= 3 &&
+-			 cast->screencopy_frame_info[DMABUF].format == DRM_FORMAT_INVALID)) {
++	if (cast->screencopy_frame_info[WL_SHM].format == DRM_FORMAT_INVALID) {
+ 		logprint(INFO, "wlroots: unable to receive a valid format from wlr_screencopy");
+ 		return -1;
++	}
++	// wlr-screencopy v3 announces DMA-BUF only if the compositor can copy into it.
++	// A headless pixman output can announce just SHM. Keep the real SHM stream.
++	if (cast->screencopy_frame_info[DMABUF].format == DRM_FORMAT_INVALID) {
++		logprint(INFO, "wlroots: no DMA-BUF format; using compositor SHM");
++		cast->avoid_dmabufs = true;
+ 	}
+ 
+ 	xdpw_pwr_stream_create(cast);

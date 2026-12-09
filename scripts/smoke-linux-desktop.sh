@@ -2,18 +2,22 @@
 # Run as an unprivileged user in a disposable Ubuntu VM/container *after* installing the .deb or per-user archive.
 # Never reuse the caller's session, display, portal, home, PipeWire socket, or clipboard.
 set -euo pipefail
-if [[ ( $# != 1 && $# != 3 ) || $EUID == 0 ]]; then
-  echo 'Usage (unprivileged): bash scripts/smoke-linux-desktop.sh EMPTY_EVIDENCE_DIR [EXPECTED_USER_DESKTOP_FILE EXPECTED_USER_ELF]' >&2; exit 2
+if [[ ( $# != 2 && $# != 4 ) || $EUID == 0 ]]; then
+  echo 'Usage (unprivileged): bash scripts/smoke-linux-desktop.sh EMPTY_EVIDENCE_DIR TEST_PORTAL [EXPECTED_USER_DESKTOP_FILE EXPECTED_USER_ELF]' >&2; exit 2
 fi
 suite="$(cd "$(dirname "$0")/../tests/linux-desktop" && pwd)"
 mkdir -p -- "$1"
 evidence="$(cd "$1" && pwd)"
 if [[ -n "$(ls -A -- "$evidence")" ]]; then echo 'Use an empty evidence directory.' >&2; exit 2; fi
-desktop=$(realpath -e -- "${2:-/usr/share/applications/screen-share.desktop}")
-app=$(realpath -e -- "${3:-/usr/lib/screen-share/screen-share}")
+portal=$(realpath -e -- "$2")
+[[ "$portal" =~ ^/tmp/screen-share-install\.[[:alnum:]]+/test-portal/xdg-desktop-portal-wlr$ && -x "$portal" ]] || {
+  echo 'Expected the verifier-built portal in an isolated test directory.' >&2; exit 2;
+}
+desktop=$(realpath -e -- "${3:-/usr/share/applications/screen-share.desktop}")
+app=$(realpath -e -- "${4:-/usr/lib/screen-share/screen-share}")
 [[ ${desktop##*/} == screen-share.desktop && ${desktop%/*} == */applications && -x $app ]] || exit 2
 dirs=/usr/share
-if [[ $# == 3 ]]; then
+if [[ $# == 4 ]]; then
   dirs="$(dirname "$(dirname "$desktop")"):/usr/share"
 fi
 shopt -s nullglob
@@ -33,4 +37,4 @@ env -i PATH=/usr/bin:/bin HOME="$work/home" XDG_RUNTIME_DIR="$work/run" \
   WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
   OMP_THREAD_LIMIT=1 LIBGL_ALWAYS_SOFTWARE=1 VK_ICD_FILENAMES="${icds[0]}" XDG_DESKTOP_PORTAL_DIR=/usr/share/xdg-desktop-portal/portals \
   timeout --signal=TERM --kill-after=10s 8m dbus-run-session -- \
-  /usr/bin/python3 -B "$suite/smoke.py" "$evidence" "$desktop" "$app"
+  /usr/bin/python3 -B "$suite/smoke.py" "$evidence" "$desktop" "$app" "$portal"

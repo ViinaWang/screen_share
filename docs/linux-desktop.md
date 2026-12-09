@@ -91,3 +91,14 @@ dmenu chooser (Fuzzel). The portal enumerates the outputs. The test reads the vi
 and exercises both Escape and an explicit acceptance. This changes only the disposable test
 session. The application uses the user's normal XDG ScreenCast picker; a physical Hyprland
 session with its default picker is a separate release check.
+
+The stock Ubuntu 24.04 test backend (xdg-desktop-portal-wlr 0.7.1) rejects this
+no-device, pixman-only output when screencopy advertises shared memory but no
+DMA-BUF ([upstream issue #289](https://github.com/emersion/xdg-desktop-portal-wlr/issues/289)).
+To exercise real frames without exposing the runner's DRM devices, the disposable
+verifier builds and starts a checksum-pinned 0.7.1 test executable from a temporary
+folder. Its small test-only patch keeps the normal SHM negotiation path when
+DMA-BUF is absent. The private session checks that exact backend owns the portal bus name.
+It still uses the real picker, real PipeWire stream and real compositor frames.
+This helper is not packaged, does not replace any system service, and is neither
+a requirement nor an installation workaround for real desktops.

@@ -135,9 +135,18 @@ as_desktop_user /usr/bin/python3 -B "$root/scripts/smoke-signal.py" "$app/screen
 apt-get install -y --no-install-recommends \
   sway grim fuzzel wlrctl wl-clipboard dbus-daemon libglib2.0-bin desktop-file-utils \
   mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core tesseract-ocr tesseract-ocr-eng python3-pil \
-  xdg-desktop-portal-wlr pipewire-bin wireplumber wtype procps
+  xdg-desktop-portal-wlr pipewire-bin wireplumber wtype procps \
+  ca-certificates curl patch gcc libc6-dev pkg-config meson ninja-build libwayland-dev wayland-protocols \
+  libpipewire-0.3-dev libinih-dev libgbm-dev libdrm-dev libsystemd-dev
+# Ubuntu Noble's stock xdpw rejects Sway's device-free pixman output after chooser approval.
+# Build only the isolated test backend; do not replace the distro's portal or package it.
+bash "$root/scripts/build-ci-wlr-portal.sh" "$job/test-portal" > "$proof/test-portal-build.log" 2>&1 || {
+  cat "$proof/test-portal-build.log" >&2; exit 1;
+}
+qa_portal="$job/test-portal/xdg-desktop-portal-wlr"
+sha256sum "$qa_portal" > "$proof/test-portal-sha256.txt"
 desktop-file-validate "$menu"
-as_desktop_user bash "$root/scripts/smoke-linux-desktop.sh" "$proof/desktop"
+as_desktop_user bash "$root/scripts/smoke-linux-desktop.sh" "$proof/desktop" "$qa_portal"
 # The no-sudo package must carry the *same bytes*, not another build.
 (cd "$app" && sha256sum screen-share screen-share-signal linux_host/*.py) > "$proof/deb-app-sha256.txt"
 user_icon_sha=$(sha256sum "$icon" | cut -d' ' -f1)
@@ -166,7 +175,7 @@ as_desktop_user env XDG_DATA_HOME="$xdg" "$bundle/install.sh" | tee "$proof/user
 (cd "$user_root" && sha256sum -c "$proof/deb-app-sha256.txt") > "$proof/user-payload-compare.txt"
 [[ $(sha256sum "$user_root/screen-share.svg" | cut -d' ' -f1) == "$user_icon_sha" ]]
 desktop-file-validate "$user_menu"
-as_desktop_user bash "$root/scripts/smoke-linux-desktop.sh" "$proof/desktop-user" "$user_menu" "$user_root/screen-share"
+as_desktop_user bash "$root/scripts/smoke-linux-desktop.sh" "$proof/desktop-user" "$qa_portal" "$user_menu" "$user_root/screen-share"
 as_desktop_user touch "$xdg/applications/unrelated-desktop-entry"
 as_desktop_user env XDG_DATA_HOME="$xdg" "$user_root/uninstall" | tee "$proof/user-uninstall.log"
 [[ ! -e "$user_root" && ! -e "$user_menu" && -f "$xdg/applications/unrelated-desktop-entry" ]]
