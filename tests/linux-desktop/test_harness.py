@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from observe_launch import observe, startup_stderr
 from pointer import keep_pointer
 from smoke import (Smoke, SEAT_HOLD_MS, filtered_menu_result, fuzzel_recorded_launch, install_private_chooser,
-                   label, portal_choice_row, rendered_label, rendered_viewer_action, source_footer, words)
+                   label, portal_choice_row, rendered_label, rendered_viewer_action, rendered_viewer_waiting, source_footer, words)
 
 
 def pack(*args):
@@ -125,6 +125,20 @@ class HarnessTests(unittest.TestCase):
         self.assertIsNone(rendered_viewer_action(im, "v3", "admit")[0])
         ImageDraw.Draw(im).rectangle((1273, 334, 1300, 353), fill="#0d0d0d")
         self.assertIsNone(rendered_viewer_action(im, "v2", "admit")[0])
+
+    def test_fresh_approval_is_visible_even_with_pointer_on_remove(self):
+        # Lossless panel from the identical Actions #35/#36 retry screenshots.
+        # The pointer masks part of Remove; the exact ID and state are legible.
+        with Image.open(Path(__file__).parent / "fixtures/retry-light-noble.png") as crop:
+            im = Image.new("RGB", (1440, 960), "#f3f3f4")
+            im.paste(crop, (400, 145))
+        pending, evidence = rendered_viewer_waiting(im, "v2")
+        self.assertTrue(pending, evidence)
+        self.assertFalse(rendered_viewer_waiting(im, "v3")[0])
+        state = im.crop((1122, 332, 1261, 354))
+        ImageDraw.Draw(im).rectangle((1122, 332, 1261, 354), fill="#ffffff")
+        im.paste(state, (1122, 400))
+        self.assertFalse(rendered_viewer_waiting(im, "v2")[0])  # status off the ID's row
 
     def test_remove_requires_the_admitted_status_and_same_viewer_row(self):
         im = Image.new("RGB", (1440, 960), "#252525")

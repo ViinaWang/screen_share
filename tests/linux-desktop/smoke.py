@@ -145,26 +145,44 @@ def rendered_label(img, phrase, region=None, *, footer=False):
     return None, attempts
 
 
+def viewer_pane(img):
+    x, y = round(img.width*.28), round(img.height*.145)
+    return x, y, img.crop((x, y, img.width, round(img.height*.82)))
+
+
+def same_viewer_row(peer, field):
+    return field[0] > peer[2] and abs(center(field)[1]-center(peer)[1]) <= max(4, (peer[3]-peer[1])*.55)
+
+
+def viewer_states(rows, viewer_id, status):
+    if not re.fullmatch(r"v[0-9]+", viewer_id):
+        raise ValueError("Test requires a real viewer ID")
+    return [(peer, state)
+            for peer in matching_text(rows, f"viewer id {viewer_id}")
+            for state in matching_text(rows, status)
+            if same_viewer_row(peer, state)]
+
+
+def rendered_viewer_waiting(img, viewer_id):
+    # Observe actual readmission state. No control is clicked, so a pointer
+    # covering an unrelated button label must not block this assertion.
+    _, _, pane = viewer_pane(img)
+    rows = words(pane)
+    return len(viewer_states(rows, viewer_id, "waiting for admission")) == 1, " ".join(w[0] for w in rows)
+
+
 def rendered_viewer_action(img, viewer_id, action):
     """Find the visible decision on this peer's row in the private fixture."""
-    if not re.fullmatch(r"v[0-9]+", viewer_id) or action not in ("admit", "remove"):
-        raise ValueError("Test requires a real viewer ID and a known action")
-    x, y = round(img.width*.28), round(img.height*.145)
-    pane = img.crop((x, y, img.width, round(img.height*.82)))
+    if action not in ("admit", "remove"):
+        raise ValueError("Test requires a known action")
+    x, y, pane = viewer_pane(img)
     rows = words(pane)
     attempts = [" ".join(w[0] for w in rows)]
-    waiting = "waiting for admission" if action == "admit" else "admitted"
-    peer_rows = []
-    for peer in matching_text(rows, f"viewer id {viewer_id}"):
-        _, cy = center(peer)
-        def same_row(box):
-            return abs(center(box)[1]-cy) <= max(4, (peer[3]-peer[1])*.55)
-        for state in matching_text(rows, waiting):
-            if state[0] <= peer[2] or not same_row(state):
-                continue
-            for remove in matching_text(rows, "remove"):
-                if remove[0] > state[2] and same_row(remove):
-                    peer_rows.append((state, remove))
+    status = "waiting for admission" if action == "admit" else "admitted"
+    peer_rows = [(state, remove)
+                 for peer, state in viewer_states(rows, viewer_id, status)
+                 for remove in matching_text(rows, "remove")
+                 if remove[0] > state[2] and same_viewer_row(peer, remove)]
     if len(peer_rows) != 1:
         return None, attempts
     state, remove = peer_rows[0]
@@ -321,6 +339,14 @@ class Smoke:
             (self.out / f"{name}.txt").write_text("\n".join(attempts) + "\n")
             return point
         return wait(f"visible {action} for viewer {viewer_id}", probe, 26)
+
+    def see_viewer_waiting(self, name, viewer_id):
+        def probe():
+            with Image.open(self.shot(name)) as im:
+                waiting, evidence = rendered_viewer_waiting(im, viewer_id)
+            (self.out / f"{name}.txt").write_text(evidence + "\n")
+            return waiting
+        wait(f"viewer {viewer_id} visibly waiting for admission", probe, 26)
 
     def hover(self, xy):
         # This is a fresh private seat on a single synthetic output, never an external host.
@@ -699,7 +725,7 @@ class Smoke:
         # not silently readmitted. Leave this unadmitted peer connected for the Stop check.
         (self.out / "viewer-request-again").touch()
         wait_receiver("removed peer requested a new offer", "viewer-retrying")
-        self.see_viewer_action("07-viewer-needs-fresh-admit", viewer_id, "admit")
+        self.see_viewer_waiting("07-viewer-needs-fresh-admit", viewer_id)
         time.sleep(3)
         assert receiver.poll() is None and not (self.out / "viewer-reoffered").exists()
         self.log("PASS: Remove ended the remote media, and the same peer needed fresh admission without stopping the share.")
