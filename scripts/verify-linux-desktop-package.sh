@@ -82,13 +82,19 @@ archive="$(dirname -- "$deb")/screen-share_${version}_linux-x86_64-user.tar.gz"
 dpkg-deb -I "$deb" > "$proof/package-info.txt"
 dpkg-deb -c "$deb" > "$proof/package-files.txt"
 sha256sum "$deb" "$archive" > "$proof/package-sha256.txt"
-apt-get install -y --no-install-recommends "$deb"
+# The official Ubuntu container excludes /usr/share/doc/* by default.
+# Retain this package's docs for the integrity check only; do not edit dpkg config.
+apt-get -o 'DPkg::Options::=--path-include=/usr/share/doc/screen-share/*' \
+  install -y --no-install-recommends "$deb"
 purge_requested=1
 [[ $(dpkg-query -W -f='${db:Status-Status}' screen-share) == installed ]]
 [[ $(readlink -f /usr/bin/screen-share) == "$app/screen-share" && -x /usr/bin/screen-share && -x "$app/screen-share-signal" ]]
 [[ -s "$icon" && -r "$menu" ]]
 dpkg --verify screen-share > "$proof/installed-verify.txt"
-[[ ! -s "$proof/installed-verify.txt" ]]
+if [[ -s "$proof/installed-verify.txt" ]]; then
+  cat "$proof/installed-verify.txt" >&2
+  exit 1
+fi
 for exe in "$app/screen-share" "$app/screen-share-signal"; do
   ldd "$exe" > "$proof/ldd-${exe##*/}.txt"
   if grep -q 'not found' "$proof/ldd-${exe##*/}.txt"; then cat "$proof/ldd-${exe##*/}.txt" >&2; exit 1; fi
