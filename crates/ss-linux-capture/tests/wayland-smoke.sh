@@ -163,6 +163,17 @@ is_backend_descendant() {
   return 1
 }
 
+chooser_ocr_matches() {
+  # Require both rows, in order. Tesseract may also see the input caret after
+  # the prompt. Never accept the label elsewhere or an unrecognised choice.
+  awk '
+    { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 == "") next; }
+    ++row == 1 && /^Share[[:space:]]+output:[[:space:]]*[|]?$/ { prompt = 1; }
+    row == 2 && /^HEADLESS[[:space:]]*-[[:space:]]*1$/ { target = 1; }
+    END { exit !(row == 2 && prompt && target); }
+  ' "$1"
+}
+
 picker() {
   local index=$1 before=$2
   candidate() {
@@ -173,10 +184,15 @@ picker() {
   }
   retry "real portal chooser $index" candidate
   visible() {
+    # The sole 1280x720 test output and 20pt centered chooser are fixed above.
+    # Keep the complete real screenshot as evidence; OCR only the two chooser
+    # rows. Sparse full-screen OCR can return nothing even when they are visible.
     kill -0 "$pick" 2>/dev/null &&
       grim -o HEADLESS-1 "$out/picker-$index.png" &&
-      tesseract "$out/picker-$index.png" "$out/picker-$index" --psm 11 2>/dev/null &&
-      grep -Ei 'HEADLESS[[:space:]-]*1' "$out/picker-$index.txt"
+      grim -g '235,262 265x75' -s 2 "$out/picker-$index-choice.png" &&
+      tesseract "$out/picker-$index-choice.png" "$out/picker-$index" -l eng --psm 6 --dpi 180 \
+        2>"$out/picker-$index-ocr.log" &&
+      chooser_ocr_matches "$out/picker-$index.txt"
   }
   retry "real output name drawn in chooser $index" visible
   # This pinned wlr backend shows the chooser during SelectSources, not Start.
