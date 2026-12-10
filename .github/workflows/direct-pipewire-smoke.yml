@@ -1,0 +1,41 @@
+name: Direct PipeWire capture smoke
+on:
+  push:
+    branches: [verify/linux-direct-pipewire]
+permissions:
+  contents: read
+jobs:
+  direct-capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install capture and disposable test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev pkg-config libclang-dev \
+            libpipewire-0.3-dev libinih-dev libgbm-dev libdrm-dev libsystemd-dev libwayland-dev wayland-protocols \
+            meson ninja-build patch curl ca-certificates sway swaybg grim fuzzel wtype \
+            xdg-desktop-portal-wlr pipewire-bin wireplumber dbus-daemon libglib2.0-bin \
+            libgl1-mesa-dri jq tesseract-ocr tesseract-ocr-eng fonts-dejavu-core
+      - name: Build and test standalone capture probe
+        run: |
+          m=crates/ss-linux-capture/Cargo.toml
+          cargo test --locked --all-targets --manifest-path "$m"
+          cargo build --locked --release --example portal_frames --manifest-path "$m"
+      - name: Exercise actual system consent and frame delivery
+        run: |
+          work=$(mktemp -d /tmp/screen-share-install.XXXXXXXX)
+          mkdir -p "$RUNNER_TEMP/direct-capture-evidence"
+          bash scripts/build-ci-wlr-portal.sh "$work/test-portal"
+          bash crates/ss-linux-capture/tests/wayland-smoke.sh \
+            "${CARGO_TARGET_DIR:-crates/ss-linux-capture/target}/release/examples/portal_frames" \
+            "$work/test-portal/xdg-desktop-portal-wlr" "$RUNNER_TEMP/direct-capture-evidence"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: direct-capture-test-evidence
+          path: ${{ runner.temp }}/direct-capture-evidence
+          if-no-files-found: ignore

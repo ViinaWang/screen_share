@@ -1,0 +1,23 @@
+# Standalone validation target until the main workspace has an approved Linux RTC
+# provider. Cargo.toml and Cargo.lock at the application root are unchanged.
+[workspace]
+resolver = "3"
+
+[package]
+name = "ss-linux-capture"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow = "=1.0.104"
+ashpd = { version = "=0.13.13", default-features = false, features = ["tokio", "screencast"] }
+futures-util = "=0.3.34"
+getrandom = "=0.4.3"
+pipewire = { version = "=0.10.1", features = ["v0_3_77"] }
+tokio = { version = "=1.53.2", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+# These are already pinned in the product lock; the derive macros require
+# direct edges for the ScreenCast v6 Start response dictionary.
+serde = { version = "=1.0.229", features = ["derive"] }
+zvariant = "=5.15.0"
