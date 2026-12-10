@@ -144,7 +144,9 @@ retry 'portal advertises monitor capture' ready
 start dbus stdbuf -oL dbus-monitor --session \
   "type='method_call',interface='org.freedesktop.portal.ScreenCast'" \
   "type='method_call',interface='org.freedesktop.portal.Session'" \
-  "type='method_call',interface='org.freedesktop.portal.Request'"
+  "type='method_call',interface='org.freedesktop.portal.Request'" \
+  "type='signal',interface='org.freedesktop.portal.Request',member='Response'" \
+  "type='signal',interface='org.freedesktop.portal.Session',member='Closed'"
 retry 'private D-Bus monitor subscribed' is_file "$out/dbus.log"
 
 is_backend_descendant() {
@@ -210,8 +212,18 @@ probe_start() {
   capture_pid=$started
 }
 probe_finish() {
+  local mode=$1
   # Termination only counts when the actual adapter proved the expected reason.
-  retry "adapter reported $1 exit" is_file "$out/$1.ended"
+  # If it already rejected the expected result, report that instead of timing out.
+  probe_finished() {
+    is_file "$out/$mode.ended" && return
+    if ! kill -0 "$capture_pid" 2>/dev/null; then
+      cat "$out/$mode.log" >&2
+      die "Adapter exited before reporting $mode."
+    fi
+    return 1
+  }
+  retry "adapter reported $mode exit" probe_finished
   wait "$capture_pid"
 }
 graph_has_capture() {

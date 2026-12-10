@@ -1,5 +1,9 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -18,6 +22,7 @@ use crate::{CaptureEnd, CaptureOptions, Frame, Source, worker};
 const CALL_LIMIT: Duration = Duration::from_secs(5);
 const PICKER_LIMIT: Duration = Duration::from_secs(180);
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
+const CANCEL_SIGNAL_GRACE: Duration = Duration::from_millis(250);
 const DESKTOP: &str = "org.freedesktop.portal.Desktop";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,13 +110,18 @@ async fn use_session(
     let deadline = Instant::now() + PICKER_LIMIT;
     selection.insert("handle_token", Value::from(select_request.token.as_str()));
     let select_body = (session, selection);
+    let select_reply = select_request.call::<HashMap<String, OwnedValue>, _>(
+        portal,
+        "SelectSources",
+        &select_body,
+    );
+    tokio::pin!(select_reply);
     let selected = tokio::select! {
         biased;
         _ = &mut *cancel => Ok(Err(CaptureEnd::Stopped)),
-        _ = closed.next() => Ok(Err(CaptureEnd::PortalClosed)),
+        _ = closed.next() => Ok(Err(closed_picker(select_request.awaiting_reply(), &mut select_reply).await)),
         _ = owner.next() => Ok(Err(CaptureEnd::PortalClosed)),
-        res = tokio::time::timeout_at(deadline,
-            select_request.call::<HashMap<String, OwnedValue>, _>(portal, "SelectSources", &select_body)) =>
+        res = tokio::time::timeout_at(deadline, &mut select_reply) =>
             res.context("ScreenCast source picker timed out").and_then(|r| r),
     };
     match select_request.close_on_end(selected).await? {
@@ -135,13 +145,14 @@ async fn use_session(
     let start_options =
         HashMap::from([("handle_token", Value::from(start_request.token.as_str()))]);
     let start_body = (session, parent, start_options);
+    let start_reply = start_request.call::<StartResult, _>(portal, "Start", &start_body);
+    tokio::pin!(start_reply);
     let started = tokio::select! {
         biased;
         _ = &mut *cancel => Ok(Err(CaptureEnd::Stopped)),
-        _ = closed.next() => Ok(Err(CaptureEnd::PortalClosed)),
+        _ = closed.next() => Ok(Err(closed_picker(start_request.awaiting_reply(), &mut start_reply).await)),
         _ = owner.next() => Ok(Err(CaptureEnd::PortalClosed)),
-        res = tokio::time::timeout_at(deadline,
-            start_request.call::<StartResult, _>(portal, "Start", &start_body)) =>
+        res = tokio::time::timeout_at(deadline, &mut start_reply) =>
             res.context("ScreenCast start picker timed out").and_then(|r| r),
     };
     let target = match start_request.close_on_end(started).await? {
@@ -213,10 +224,31 @@ async fn selection_options(
     Ok(selection)
 }
 
+/// The portal may deliver the denial Response and Session::Closed together.
+/// Closure wins authority decisions; the matching request's explicit denial
+/// can refine the user-visible end reason, but success can never reopen a lease.
+async fn closed_picker<T>(
+    awaiting_reply: bool,
+    reply: impl Future<Output = Result<Result<T, CaptureEnd>>>,
+) -> CaptureEnd {
+    // Do not poll a future that might still be issuing an unconfirmed method.
+    if awaiting_reply
+        && matches!(
+            tokio::time::timeout(CANCEL_SIGNAL_GRACE, reply).await,
+            Ok(Ok(Err(CaptureEnd::PickerCancelled)))
+        )
+    {
+        CaptureEnd::PickerCancelled
+    } else {
+        CaptureEnd::PortalClosed
+    }
+}
+
 struct PendingRequest {
     proxy: zbus::Proxy<'static>,
     handle: OwnedObjectPath,
     token: String,
+    awaiting_reply: AtomicBool,
 }
 
 impl PendingRequest {
@@ -250,7 +282,12 @@ impl PendingRequest {
             proxy,
             handle,
             token,
+            awaiting_reply: AtomicBool::new(false),
         })
+    }
+
+    fn awaiting_reply(&self) -> bool {
+        self.awaiting_reply.load(Ordering::Relaxed)
     }
 
     async fn call<T, B>(
@@ -273,6 +310,7 @@ impl PendingRequest {
             returned == self.handle,
             "portal did not honor the scoped {method} handle"
         );
+        self.awaiting_reply.store(true, Ordering::Relaxed);
         let message = response
             .next()
             .await
@@ -355,6 +393,41 @@ mod tests {
         StartResult {
             streams: vec![(node, props)],
         }
+    }
+
+    #[tokio::test]
+    async fn session_close_accepts_only_explicit_denial_as_a_terminal_reason() {
+        assert_eq!(
+            closed_picker::<()>(true, async {
+                tokio::task::yield_now().await;
+                Ok(Err(CaptureEnd::PickerCancelled))
+            })
+            .await,
+            CaptureEnd::PickerCancelled
+        );
+        assert_eq!(
+            closed_picker(true, async { Ok(Ok(Target::Node(5))) }).await,
+            CaptureEnd::PortalClosed
+        );
+        assert_eq!(
+            closed_picker::<()>(true, async { anyhow::bail!("bus no longer available") }).await,
+            CaptureEnd::PortalClosed
+        );
+        assert_eq!(
+            closed_picker::<()>(true, std::future::pending()).await,
+            CaptureEnd::PortalClosed
+        );
+    }
+
+    #[tokio::test]
+    async fn session_close_does_not_poll_an_unissued_or_unconfirmed_picker() {
+        assert_eq!(
+            closed_picker::<()>(false, async {
+                panic!("must not issue a picker after closure")
+            })
+            .await,
+            CaptureEnd::PortalClosed
+        );
     }
 
     #[test]
