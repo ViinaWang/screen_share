@@ -11,7 +11,11 @@ or window, without a restore token. It uses the approved, restricted FD
 node ID when the portal doesn't provide a serial. It won't connect to a default
 remote, unrelated node or fallback capture backend. Session/owner loss and local
 Stop cancel the worker; Stop also works while the picker is open. Each new share
-gets a new system picker; no permissions are persisted here.
+gets a new system picker; no permissions are persisted here. Both
+`SelectSources` and `Start` can wait for a person, depending on the backend.
+Stop closes the pending request and session without ever opening media.
+Older wlr backends that wait synchronously for an external chooser may leave
+that UI visible until it is dismissed; it no longer belongs to a live client.
 
 The adapter negotiates one CPU-readable 8-bit packed plane: BGRx, BGRA, RGBx or
 RGBA, in native sizes up to 7680×4320. It validates dimensions, positive stride,
@@ -58,7 +62,9 @@ observes its PID and rendered output name, denies one request, abandons another
 while the picker is still open, then accepts two requests normally. Each allowed
 session must receive distinctly dark and light compositor pixels through the
 actual restricted PipeWire connection. It inspects graph creation/removal and
-requires termination on local Stop or loss of the portal frontend. No screen
+requires termination on local Stop or loss of the portal frontend. For a
+legacy chooser that stays visible after a proven local Stop, the test logs the
+limitation and presses Escape before asking for the next share. No screen
 frames or permissions come from the harness itself. The headless result is not
 a physical Hyprland/KDE/GNOME compatibility result or a GPUI acceptance test.
 

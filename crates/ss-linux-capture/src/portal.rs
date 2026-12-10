@@ -4,12 +4,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use ashpd::WindowIdentifier;
-use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
 use ashpd::desktop::{PersistMode, Response, ResponseError, Session};
 use ashpd::zbus;
 use futures_util::StreamExt;
+use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{oneshot, watch};
-use zvariant::{OwnedObjectPath, OwnedValue, Value};
+use tokio::time::Instant;
+use zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type, Value};
 
 use crate::{CaptureEnd, CaptureOptions, Frame, Source, worker};
 
@@ -88,40 +90,62 @@ async fn use_session(
     };
     futures_util::pin_mut!(closed, owner);
 
-    let selected = tokio::select! {
+    let (mut selection, select_request) = tokio::select! {
         biased;
         _ = &mut *cancel => return Ok(CaptureEnd::Stopped),
         _ = closed.next() => return Ok(CaptureEnd::PortalClosed),
         _ = owner.next() => return Ok(CaptureEnd::PortalClosed),
-        res = tokio::time::timeout(CALL_LIMIT, select(portal, session, options)) =>
-            res.context("ScreenCast SelectSources timed out")?,
+        res = tokio::time::timeout(CALL_LIMIT, async {
+            Ok::<_, anyhow::Error>((selection_options(portal, options).await?,
+                                    PendingRequest::new(connection).await?))
+        }) => res.context("preparing ScreenCast SelectSources timed out")??,
     };
-    selected?;
-
-    let (proxy, handle, token) = tokio::select! {
-        biased;
-        _ = &mut *cancel => return Ok(CaptureEnd::Stopped),
-        _ = closed.next() => return Ok(CaptureEnd::PortalClosed),
-        _ = owner.next() => return Ok(CaptureEnd::PortalClosed),
-        res = tokio::time::timeout(CALL_LIMIT, start_request(connection)) =>
-            res.context("preparing the screen picker timed out")??,
-    };
+    // Older wlr portals choose the source in SelectSources. Other desktops
+    // show the chooser in Start. Treat both as one cancellable human decision.
+    let deadline = Instant::now() + PICKER_LIMIT;
+    selection.insert("handle_token", Value::from(select_request.token.as_str()));
+    let select_body = (session, selection);
     let selected = tokio::select! {
         biased;
         _ = &mut *cancel => Ok(Err(CaptureEnd::Stopped)),
         _ = closed.next() => Ok(Err(CaptureEnd::PortalClosed)),
         _ = owner.next() => Ok(Err(CaptureEnd::PortalClosed)),
-        res = tokio::time::timeout(PICKER_LIMIT, start(portal, session, &proxy, &handle, &token, options)) =>
-            res.context("screen picker timed out").and_then(|r| r),
+        res = tokio::time::timeout_at(deadline,
+            select_request.call::<HashMap<String, OwnedValue>, _>(portal, "SelectSources", &select_body)) =>
+            res.context("ScreenCast source picker timed out").and_then(|r| r),
     };
-
-    // On Stop, timeout or portal failure, explicitly dismiss a potentially open
-    // Request. Never retry Start or substitute a different source.
-    if !matches!(selected, Ok(Ok(_))) {
-        let _ = tokio::time::timeout(CLOSE_LIMIT, proxy.call::<_, _, ()>("Close", &())).await;
+    match select_request.close_on_end(selected).await? {
+        Ok(_) => {}
+        Err(end) => return Ok(end),
     }
-    let target = match selected? {
-        Ok(target) => target,
+
+    let start_request = tokio::select! {
+        biased;
+        _ = &mut *cancel => return Ok(CaptureEnd::Stopped),
+        _ = closed.next() => return Ok(CaptureEnd::PortalClosed),
+        _ = owner.next() => return Ok(CaptureEnd::PortalClosed),
+        res = tokio::time::timeout(CALL_LIMIT, PendingRequest::new(connection)) =>
+            res.context("preparing ScreenCast Start timed out")??,
+    };
+    let parent = options
+        .parent_window
+        .as_ref()
+        .map(WindowIdentifier::to_string)
+        .unwrap_or_default();
+    let start_options =
+        HashMap::from([("handle_token", Value::from(start_request.token.as_str()))]);
+    let start_body = (session, parent, start_options);
+    let started = tokio::select! {
+        biased;
+        _ = &mut *cancel => Ok(Err(CaptureEnd::Stopped)),
+        _ = closed.next() => Ok(Err(CaptureEnd::PortalClosed)),
+        _ = owner.next() => Ok(Err(CaptureEnd::PortalClosed)),
+        res = tokio::time::timeout_at(deadline,
+            start_request.call::<StartResult, _>(portal, "Start", &start_body)) =>
+            res.context("ScreenCast start picker timed out").and_then(|r| r),
+    };
+    let target = match start_request.close_on_end(started).await? {
+        Ok(approved) => approved_target(approved, options.source)?,
         Err(end) => return Ok(end),
     };
 
@@ -150,11 +174,10 @@ async fn use_session(
     Ok(end)
 }
 
-async fn select(
+async fn selection_options(
     portal: &Screencast,
-    session: &Session<Screencast>,
     options: &CaptureOptions,
-) -> Result<()> {
+) -> Result<HashMap<&'static str, Value<'static>>> {
     let source = match options.source {
         Source::Monitor => SourceType::Monitor,
         Source::Window => SourceType::Window,
@@ -168,15 +191,16 @@ async fn select(
     } else {
         CursorMode::Hidden
     };
-    let mut selection = SelectSourcesOptions::default()
-        .set_sources(Some(source.into()))
-        .set_multiple(false);
+    let mut selection = HashMap::from([
+        ("types", Value::from(source as u32)),
+        ("multiple", Value::from(false)),
+    ]);
     if portal.version() >= 2 {
         ensure!(
             portal.available_cursor_modes().await?.contains(cursor),
             "the current portal does not support the requested cursor mode"
         );
-        selection = selection.set_cursor_mode(cursor);
+        selection.insert("cursor_mode", Value::from(cursor as u32));
     } else {
         ensure!(
             !options.cursor,
@@ -184,89 +208,104 @@ async fn select(
         );
     }
     if portal.version() >= 4 {
-        selection = selection.set_persist_mode(PersistMode::DoNot);
+        selection.insert("persist_mode", Value::from(PersistMode::DoNot as u32));
     }
-    portal
-        .select_sources(session, selection)
-        .await?
-        .response()
-        .context("the portal refused the requested source")
+    Ok(selection)
 }
 
-async fn start_request(
-    connection: &zbus::Connection,
-) -> Result<(zbus::Proxy<'static>, OwnedObjectPath, String)> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes)
-        .map_err(|error| anyhow::anyhow!("portal request randomness unavailable: {error}"))?;
-    use std::fmt::Write;
-    let mut token = String::from("ss_");
-    for b in bytes {
-        let _ = write!(token, "{b:02x}");
+struct PendingRequest {
+    proxy: zbus::Proxy<'static>,
+    handle: OwnedObjectPath,
+    token: String,
+}
+
+impl PendingRequest {
+    async fn new(connection: &zbus::Connection) -> Result<Self> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|error| anyhow::anyhow!("portal request randomness unavailable: {error}"))?;
+        use std::fmt::Write;
+        let mut token = String::from("ss_");
+        for b in bytes {
+            let _ = write!(token, "{b:02x}");
+        }
+        let sender = connection
+            .unique_name()
+            .context("portal bus has no unique name")?
+            .as_str()
+            .strip_prefix(':')
+            .context("invalid unique portal bus name")?
+            .replace('.', "_");
+        let handle = OwnedObjectPath::try_from(format!(
+            "/org/freedesktop/portal/desktop/request/{sender}/{token}"
+        ))?;
+        let proxy = zbus::Proxy::new_owned(
+            connection.clone(),
+            DESKTOP,
+            handle.clone(),
+            "org.freedesktop.portal.Request",
+        )
+        .await?;
+        Ok(Self {
+            proxy,
+            handle,
+            token,
+        })
     }
-    let sender = connection
-        .unique_name()
-        .context("portal bus has no unique name")?
-        .as_str()
-        .strip_prefix(':')
-        .context("invalid unique portal bus name")?
-        .replace('.', "_");
-    let handle = OwnedObjectPath::try_from(format!(
-        "/org/freedesktop/portal/desktop/request/{sender}/{token}"
-    ))?;
-    let proxy = zbus::Proxy::new_owned(
-        connection.clone(),
-        DESKTOP,
-        handle.clone(),
-        "org.freedesktop.portal.Request",
-    )
-    .await?;
-    Ok((proxy, handle, token))
+
+    async fn call<T, B>(
+        &self,
+        portal: &Screencast,
+        method: &'static str,
+        body: &B,
+    ) -> Result<Result<T, CaptureEnd>>
+    where
+        T: DeserializeOwned + Type,
+        B: Serialize + DynamicType,
+    {
+        // Subscribe before calling the portal, including immediate replies.
+        let mut response = self.proxy.receive_signal("Response").await?;
+        let returned: OwnedObjectPath = portal
+            .call(method, body)
+            .await
+            .with_context(|| format!("ScreenCast {method} request"))?;
+        ensure!(
+            returned == self.handle,
+            "portal did not honor the scoped {method} handle"
+        );
+        let message = response
+            .next()
+            .await
+            .with_context(|| format!("ScreenCast {method} ended without a response"))?;
+        match message.body().deserialize::<Response<T>>()? {
+            Response::Ok(value) => Ok(Ok(value)),
+            Response::Err(ResponseError::Cancelled) => Ok(Err(CaptureEnd::PickerCancelled)),
+            Response::Err(ResponseError::Other) => {
+                bail!("the system declined or failed ScreenCast {method}")
+            }
+        }
+    }
+
+    async fn close_on_end<T>(
+        &self,
+        result: Result<Result<T, CaptureEnd>>,
+    ) -> Result<Result<T, CaptureEnd>> {
+        if !matches!(result, Ok(Ok(_))) {
+            // No retry, alternate source or FD after Stop, timeout, or portal failure.
+            let _ =
+                tokio::time::timeout(CLOSE_LIMIT, self.proxy.call::<_, _, ()>("Close", &())).await;
+        }
+        result
+    }
 }
 
 // ashpd 0.13's typed Stream drops the newly added pipewire-serial field. Use
-// the exact same public ScreenCast Start method for this one request, so we can
-// pin the approved node by serial and cancel its handle while the picker is open.
+// the same public ScreenCast Start method with a typed result to keep the
+// approved serial. Both interactive methods own their cancellable handles.
 #[derive(Debug, zvariant::DeserializeDict, zvariant::Type)]
 #[zvariant(signature = "dict")]
 struct StartResult {
     streams: Vec<(u32, HashMap<String, OwnedValue>)>,
-}
-
-async fn start(
-    portal: &Screencast,
-    session: &Session<Screencast>,
-    request: &zbus::Proxy<'_>,
-    handle: &OwnedObjectPath,
-    token: &str,
-    options: &CaptureOptions,
-) -> Result<Result<Target, CaptureEnd>> {
-    let mut reply = request.receive_signal("Response").await?;
-    let parent = options
-        .parent_window
-        .as_ref()
-        .map(WindowIdentifier::to_string)
-        .unwrap_or_default();
-    let options_map = HashMap::from([("handle_token", Value::from(token))]);
-    let returned: OwnedObjectPath = portal
-        .call("Start", &(session, parent, options_map))
-        .await
-        .context("opening the system screen picker")?;
-    ensure!(
-        &returned == handle,
-        "portal did not honor the scoped screen picker handle"
-    );
-    let message = reply
-        .next()
-        .await
-        .context("screen picker closed before sending a response")?;
-    match message.body().deserialize::<Response<StartResult>>()? {
-        Response::Ok(value) => Ok(Ok(approved_target(value, options.source)?)),
-        Response::Err(ResponseError::Cancelled) => Ok(Err(CaptureEnd::PickerCancelled)),
-        Response::Err(ResponseError::Other) => {
-            bail!("the system screen picker declined or failed this request")
-        }
-    }
 }
 
 fn approved_target(value: StartResult, source: Source) -> Result<Target> {
@@ -351,10 +390,17 @@ mod tests {
             Target::Serial(0x1_0000_0011)
         );
 
+        let blank: HashMap<&str, Value<'_>> = HashMap::new();
+        let selected = zvariant::to_bytes(ctx, &(0u32, blank)).unwrap();
+        let (out, _): (Response<HashMap<String, OwnedValue>>, _) = selected.deserialize().unwrap();
+        assert!(matches!(out, Response::Ok(details) if details.is_empty()));
+
         for (code, expected) in [(1, ResponseError::Cancelled), (2, ResponseError::Other)] {
             let blank: HashMap<&str, Value<'_>> = HashMap::new();
             let error = zvariant::to_bytes(ctx, &(code as u32, blank)).unwrap();
             let (out, _): (Response<StartResult>, _) = error.deserialize().unwrap();
+            assert!(matches!(out, Response::Err(error) if error == expected));
+            let (out, _): (Response<HashMap<String, OwnedValue>>, _) = error.deserialize().unwrap();
             assert!(matches!(out, Response::Err(error) if error == expected));
         }
     }

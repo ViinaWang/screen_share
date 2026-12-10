@@ -17,7 +17,28 @@ if [[ ${1:-} != --private-session ]]; then
   out=$(realpath -e -- "$3")
   [[ -z $(ls -A -- "$out") ]] || die "Use an empty evidence directory."
   work=$(mktemp -d /tmp/ss-direct-portal.XXXXXXXX)
-  trap 'rm -rf -- "$work"' EXIT
+  cleanup_outer() {
+    local rc=$? doc="$work/run/doc" fs i
+    trap - EXIT
+    # The private Documents portal may leave its FUSE mount until the session
+    # bus teardown finishes. Never traverse the mount with rm, and never act
+    # on the runner's original XDG_RUNTIME_DIR.
+    for i in {1..6}; do
+      fs=$(findmnt -rn --mountpoint "$doc" -o FSTYPE) || break
+      if [[ $fs = fuse.portal ]] && command -v fusermount3 >/dev/null; then
+        timeout 1s fusermount3 -u -- "$doc" 2>/dev/null || true
+      fi
+      sleep .1
+    done
+    if findmnt -rn --mountpoint "$doc" >/dev/null; then
+      printf 'Private document mount did not detach: %s\n' "$doc" >&2
+      ((rc)) || rc=1
+    elif ! rm -rf --one-file-system -- "$work"; then
+      ((rc)) || rc=1
+    fi
+    exit "$rc"
+  }
+  trap cleanup_outer EXIT
   umask 077
   mkdir -p -- "$work"/{home,run,config,cache,data,state}
   script=$(realpath -e -- "$0")
@@ -126,13 +147,29 @@ start dbus stdbuf -oL dbus-monitor --session \
   "type='method_call',interface='org.freedesktop.portal.Request'"
 retry 'private D-Bus monitor subscribed' is_file "$out/dbus.log"
 
+is_backend_descendant() {
+  local pid=$1 parent step
+  # The real wlr backend invokes /bin/sh -c <chooser>; Fuzzel need not
+  # be a direct child. Follow only this observed PID's bounded ancestry.
+  for step in {1..8}; do
+    parent=$(awk '$1 == "PPid:" { print $2 }' "/proc/$pid/status" 2>/dev/null) || return 1
+    [[ $parent =~ ^[0-9]+$ && $parent -gt 1 && $parent != "$pid" ]] || return 1
+    if [[ $parent = "$backend_pid" ]]; then
+      [[ $(readlink -f -- "/proc/$parent/exe") = "$backend" ]]
+      return
+    fi
+    pid=$parent
+  done
+  return 1
+}
+
 picker() {
   local index=$1 before=$2
   candidate() {
     pick=$(sed -n "${index}p" "$XDG_RUNTIME_DIR/chooser-pids" 2>/dev/null) || return 1
     [[ $pick =~ ^[0-9]+$ ]] || return 1
     [[ $(readlink -f -- "/proc/$pick/exe") = /usr/bin/fuzzel ]] || return 1
-    grep -q "^PPid:[[:space:]]*$backend_pid$" "/proc/$pick/status"
+    is_backend_descendant "$pick"
   }
   retry "real portal chooser $index" candidate
   visible() {
@@ -142,8 +179,10 @@ picker() {
       grep -Ei 'HEADLESS[[:space:]-]*1' "$out/picker-$index.txt"
   }
   retry "real output name drawn in chooser $index" visible
-  [[ $(grep -c 'member=OpenPipeWireRemote' "$out/dbus.log" || true) = "$before" ]] ||
-    die "Media FD opened before explicit portal approval."
+  # This pinned wlr backend shows the chooser during SelectSources, not Start.
+  [[ $(grep -c 'member=Start$' "$out/dbus.log" || true) = "$before" &&
+     $(grep -c 'member=OpenPipeWireRemote' "$out/dbus.log" || true) = "$before" ]] ||
+    die "Start or media FD before this explicit portal approval."
 }
 
 dialog_key() {
@@ -174,16 +213,33 @@ probe_start picker-cancel
 picker 1 0
 dialog_key Escape
 probe_finish picker-cancel
-[[ $(grep -c 'member=OpenPipeWireRemote' "$out/dbus.log" || true) = 0 ]] ||
-  die 'Cancellation unexpectedly granted media.'
+[[ $(grep -Ec 'member=(Start|OpenPipeWireRemote)$' "$out/dbus.log" || true) = 0 ]] ||
+  die 'Cancellation unexpectedly proceeded to Start or media.'
 
 probe_start stop-picker
 picker 2 0
+request_closes=$(grep -c 'interface=org.freedesktop.portal.Request; member=Close' "$out/dbus.log" || true)
+session_closes=$(grep -c 'interface=org.freedesktop.portal.Session; member=Close' "$out/dbus.log" || true)
 kill -INT "$capture_pid"
 probe_finish stop-picker
-retry 'locally stopped picker closed' no_picker
-[[ $(grep -c 'member=OpenPipeWireRemote' "$out/dbus.log" || true) = 0 ]] ||
-  die 'Local stop unexpectedly granted media.'
+[[ $(grep -c 'interface=org.freedesktop.portal.Request; member=Close' "$out/dbus.log" || true) -eq $((request_closes+1)) &&
+   $(grep -c 'interface=org.freedesktop.portal.Session; member=Close' "$out/dbus.log" || true) -eq $((session_closes+1)) ]] ||
+  die 'Local Stop must close the pending request and its portal session.'
+[[ $(grep -Ec 'member=(Start|OpenPipeWireRemote)$' "$out/dbus.log" || true) = 0 ]] ||
+  die 'Stopping the picker unexpectedly proceeded to Start or media.'
+for _ in {1..20}; do
+  no_picker && break
+  sleep .1
+done
+if ! no_picker; then
+  # xdpw 0.7.1 is synchronously waiting for its external chooser child.
+  # The stopped app no longer holds a grant, but cannot dismiss that old UI.
+  # Record the limit and press real Escape to free the fixture for the next test.
+  printf '%s\n' 'Stopped client and closed its request/session before approval. Legacy wlr picker remained visible; dismissed with Escape for test cleanup.' |
+    tee "$out/stop-picker-ui-note.txt"
+  dialog_key Escape
+fi
+retry 'stopped or explicitly dismissed legacy picker closed' no_picker
 
 for pair in 'stop 3' 'portal-gone 4'; do
   read -r mode index <<<"$pair"
