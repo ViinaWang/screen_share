@@ -61,3 +61,5 @@ actual restricted PipeWire connection. It inspects graph creation/removal and
 requires termination on local Stop or loss of the portal frontend. No screen
 frames or permissions come from the harness itself. The headless result is not
 a physical Hyprland/KDE/GNOME compatibility result or a GPUI acceptance test.
+
+This branch only runs the capture probe workflow. It cannot publish or package the product; desktop integration and release are verified separately.
